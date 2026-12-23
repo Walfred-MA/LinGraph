@@ -62,6 +62,7 @@ For LinGraph output, replace each filename with
 | `--jobs N` | `8` | Maximum number of pairwise benchmarks running concurrently. |
 | `--fp FILE` | No VCF output | Write child calls without a match in any parental haplotype. |
 | `--keep-temp` | Off on success | Retain prepared VCFs, pairwise results, the coverage BED, and logs. |
+| `--whole-genome` | Off | Skip the parental coverage intersection and benchmark every call; `##referenceCoverage` headers are then not required. |
 
 ## Results
 

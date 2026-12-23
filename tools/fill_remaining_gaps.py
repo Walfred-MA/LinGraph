@@ -13,7 +13,8 @@ For every gap:
   2. k-mer blocks (tools/kmer_blocks.py): the reference region cut with its own
      31-mers occurring < 255 times, the query region with that same k-mer set;
   3. BlockMatchDP: --pair-score log (similarity capped at 0.999), --gap-factor
-     0.1, --max-occurrence 255, --top-cells 15000;
+     0.1, --pair-mismatch 1 (blocks with nothing in common stay unpaired),
+     --max-occurrence 255, --top-cells 15000;
   4. tools/block_guided_align.py (±15 kb block alignments, trimming, merge by
      similarity; query gaps relocated to a clear best reference hit inside the
      region, else inserted);
@@ -108,6 +109,7 @@ def run_gap(gap, query, reference, args, work):
                             + (["--occurrence-source", args.occurrence_source]
                                if args.occurrence_source != "both" else [])
                             + (["--gap-open-mean", str(args.gap_open_mean)] if args.gap_open_mean else [])
+                            + (["--pair-mismatch", str(args.pair_mismatch)] if args.pair_mismatch else [])
                             + (["--gap-open-factor", str(args.gap_open_factor)]
                                if args.gap_open_factor is not None else []),
                             capture_output=True, text=True)
@@ -176,6 +178,10 @@ def main(argv=None):
     parser.add_argument("--gap-open-mean", type=float, default=0.0,
                         help="BlockMatchDP --gap-open-mean: extra cost per run of unpaired blocks, in "
                              "mean block self-matches (default: 0, off)")
+    parser.add_argument("--pair-mismatch", type=float, default=1.0,
+                        help="BlockMatchDP --pair-mismatch: pairing two blocks also costs this times "
+                             "(1 - similarity) times their mean self-match, so blocks with nothing in "
+                             "common stay unpaired (default: 1; 0 turns it off)")
     parser.add_argument("--minimap2", default="minimap2")
     parser.add_argument("--only", help="comma-separated gap names to run")
     args = parser.parse_args(argv)

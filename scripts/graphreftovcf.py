@@ -6028,7 +6028,7 @@ def write_vcf_header(
     handle.write('##INFO=<ID=SVINSSEQ,Number=1,Type=String,Description="Complete representative inserted sequence; required for every allele with an inserted component">\n')
     handle.write('##INFO=<ID=SVDELSEQ,Number=1,Type=String,Description="Representative deleted reference sequence for alleles with deleted component <=500 bp, otherwise .">\n')
     handle.write('##INFO=<ID=QUERYSEQ,Number=1,Type=String,Description="VCF-escaped representative query contig and 0-based query coordinate or range with strand, separated by |">\n')
-    handle.write('##INFO=<ID=PACLASS,Number=1,Type=String,Description="Pseudo-linear assignment class of the representative observation: primary or fulllocusdup">\n')
+    handle.write('##INFO=<ID=PACLASS,Number=1,Type=String,Description="Pseudo-linear assignment class of the representative observation: primary, fulllocusdup, consecutivedup (consecutive source-locus insertion pieces joined in query order), or anchorplaced (query sequence without an alignment, inserted at the reference point GenomeLift gave its PA by anchors)">\n')
     handle.write('##INFO=<ID=PAMAP,Number=.,Type=Integer,Description="IDs of the ##pseudoLinearMapping entries the record was called from; their Path is pri (location layer: the haplotype\'s bases at this position) or alt (sequence-source layer: a copy\'s source or calls along it; adds no bases to the haplotype)">\n')
     handle.write('##INFO=<ID=ALTERNATIVECIGAR,Number=1,Type=String,Description="Query-to-source-locus alignment CIGAR for a full-locus duplication insertion; adjacent elected pieces are joined by &">\n')
     handle.write('##FORMAT=<ID=GT,Number=1,Type=String,Description="Haploid genotype: 1 variant, 0 callable reference, . no call">\n')
@@ -8403,6 +8403,21 @@ def _lift_category(assignment: Optional[dict]) -> str:
     return "."
 
 
+def _is_consecutive_dup_group(group: object) -> bool:
+    """A dup_group made by _assign_consecutive_source_groups: consecutive
+    source-locus insertion pieces joined into one insertion (ids C<n>:...)."""
+    return str(group or "").startswith("C")
+
+
+def _is_lift_placed_group(group: object) -> bool:
+    """A dup_group made by pseudolinear_assignments._place_lifted_pieces:
+    query sequence no alignment row describes, inserted at the reference
+    point GenomeLift gave its PA by anchors (ids L<n>:...). An ordinary
+    insertion with a position of that origin (PACLASS anchorplaced), not a
+    copy of a locus."""
+    return str(group or "").startswith("L")
+
+
 def _is_full_locus_dup_assignment(assignment: Optional[dict]) -> bool:
     """Identify an alternative-source insertion covering a duplicated PA.
 
@@ -8462,7 +8477,19 @@ def _annotate_pseudolinear_provenance(
             and sv.encoded
             and not sv.source_relative
         )
-        sv.pa_class = "fulllocusdup" if is_full_locus_dup else "primary"
+        # The joined parent of a consecutive-source group (dup_group C<n>).
+        is_consecutive_dup = bool(
+            sv.encoded
+            and not sv.source_relative
+            and any(
+                _is_consecutive_dup_group(item[2].get("dup_group"))
+                for item in candidates
+            )
+        )
+        sv.pa_class = (
+            "consecutivedup" if is_consecutive_dup
+            else "fulllocusdup" if is_full_locus_dup else "primary"
+        )
         alternative_cigar = (
             duplication_assignment.get("alternative_alignment_cigar")
             if is_full_locus_dup else ""
@@ -8779,23 +8806,33 @@ def parse_pseudolinear_row_events(row: dict, assignments: Sequence[dict], ctx: d
             # mapped intervals must not turn an unsupported gap into a VCF INS.
             continue
         full_locus_dup_assignment = _is_full_locus_dup_assignment(assignment)
+        # A C group joins consecutive source-locus insertion pieces that are
+        # not a validated duplicated PA (pseudolinear_assignments.
+        # _assign_consecutive_source_groups): one parent insertion, PACLASS
+        # consecutivedup, always written.
+        consecutive_dup = (
+            _is_consecutive_dup_group(dup_group)
+            or _is_lift_placed_group(dup_group)
+        )
         if kind == 'INSERTION' and alternate:
             # Alternative-source election is callable only for a duplicated
-            # PA.  A primary PA or an outside-PA interval that loses reference
-            # ownership must not become either a source-relative call or a
-            # synthetic parent insertion.
-            if not full_locus_dup_assignment:
+            # PA or a consecutive-source group.  A primary PA or an
+            # outside-PA interval that loses reference ownership must not
+            # become either a source-relative call or a synthetic parent
+            # insertion.
+            if not full_locus_dup_assignment and not consecutive_dup:
                 continue
-            alt_cigar = assignment.get('alternative_alignment_cigar', '')
-            if not alt_cigar or alt_cigar == '.':
-                raise ValueError('pseudo-linear alternative alignment is missing its CIGAR; rerun gapfill')
-            source_pieces.append(dict(base, path=assignment['alternative_path'],
-                r0=assignment['alternative_start'], r1=assignment['alternative_end'],
-                direction='<' if assignment.get('alternative_strand') in {'-', '<'} else '>',
-                cigar=alt_cigar, source_relative=True))
-            if not ctx.get('locus_dup_as_insert', True):
+            if full_locus_dup_assignment:
+                alt_cigar = assignment.get('alternative_alignment_cigar', '')
+                if not alt_cigar or alt_cigar == '.':
+                    raise ValueError('pseudo-linear alternative alignment is missing its CIGAR; rerun gapfill')
+                source_pieces.append(dict(base, path=assignment['alternative_path'],
+                    r0=assignment['alternative_start'], r1=assignment['alternative_end'],
+                    direction='<' if assignment.get('alternative_strand') in {'-', '<'} else '>',
+                    cigar=alt_cigar, source_relative=True))
+            if not consecutive_dup and not ctx.get('locus_dup_as_insert', True):
                 continue
-        if dup_group and not ctx.get('locus_dup_as_insert', True):
+        if dup_group and not consecutive_dup and not ctx.get('locus_dup_as_insert', True):
             continue
         if path in {None, '', '.'} or not isinstance(r0, int) or not isinstance(r1, int):
             # Unanchored sequence remains in the report; it cannot form a
@@ -8901,7 +8938,19 @@ def parse_pseudolinear_row_events(row: dict, assignments: Sequence[dict], ctx: d
                 or _is_full_locus_dup_assignment(first['assignment'])
             )
         )
-        run_pa_class = 'fulllocusdup' if full_locus_dup else 'primary'
+        consecutive_run = bool(
+            not first['source_relative']
+            and any(_is_consecutive_dup_group(piece.get('dup_group')) for piece in run)
+        )
+        lift_placed_run = bool(
+            not first['source_relative']
+            and any(_is_lift_placed_group(piece.get('dup_group')) for piece in run)
+        )
+        run_pa_class = (
+            'consecutivedup' if consecutive_run
+            else 'anchorplaced' if lift_placed_run
+            else 'fulllocusdup' if full_locus_dup else 'primary'
+        )
         alternative_cigars = list(dict.fromkeys(
             str(piece['assignment'].get('alternative_alignment_cigar') or '')
             for piece in run
@@ -9019,7 +9068,9 @@ def parse_pseudolinear_row_events(row: dict, assignments: Sequence[dict], ctx: d
                     ) else group_assignment['reference_end']
                 )
                 sv.pseudolinear_group_pa_class = (
-                    'fulllocusdup'
+                    'consecutivedup' if consecutive_run
+                    else 'anchorplaced' if lift_placed_run
+                    else 'fulllocusdup'
                     if any(piece.get('dup_group') for piece in run)
                     else 'primary'
                 )
@@ -9053,10 +9104,19 @@ def parse_pseudolinear_row_events(row: dict, assignments: Sequence[dict], ctx: d
 
     def duplication_key(piece):
         assignment = piece['assignment']
-        if (
-            piece['source_relative']
-            or assignment.get('alternative_path') in {None, '', '.'}
-        ):
+        if piece['source_relative']:
+            return None
+        if assignment.get('alternative_path') in {None, '', '.'}:
+            if (
+                _is_consecutive_dup_group(piece.get('dup_group'))
+                or _is_lift_placed_group(piece.get('dup_group'))
+            ):
+                # A consecutive-source group's member without a source locus
+                # (or a GenomeLift-placed row) is walked like the group's
+                # other members: never as the continuation of a neighbouring
+                # alignment's run, whose calls would all take the group's
+                # class.
+                return ('', piece['dup_group'])
             return None
         return (
             assignment.get('alternative_path'),

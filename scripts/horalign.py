@@ -6,8 +6,9 @@ Steps (the k-mer-block method of the remaining-gap fill):
   1. k-mer blocks (kmer_blocks.py): the reference is cut into repeat-unit copies
      with its own canonical 31-mers seen < --max-occurrence times, the query with
      the reference's usable 31-mers. The two sequences are cut at the same time.
-  2. BlockMatchDP (threaded k-mer matching): --pair-score log, --gap-factor 0.1;
-     the two ordered copy lists are aligned end to end.
+  2. BlockMatchDP (threaded k-mer matching): --pair-score log, --gap-factor 0.1,
+     --pair-mismatch 1; the two ordered copy lists are aligned end to end, and
+     copies with nothing in common stay unpaired.
   3. block_guided_align.py with --anchored-ends: every paired copy is aligned at
      base level with +-15 kb flanks (in parallel), pieces are trimmed and merged
      by similarity, and every query gap is mapped to the whole reference with
@@ -105,6 +106,10 @@ def main(argv=None):
                           help="use 31-mers seen fewer times than this (default: 255)")
     advanced.add_argument("--top-cells", type=int, default=15_000,
                           help="BlockMatchDP --top-cells (default: 15000)")
+    advanced.add_argument("--pair-mismatch", type=float, default=1.0,
+                          help="BlockMatchDP --pair-mismatch: pairing two copies also costs this times "
+                               "(1 - similarity) times their mean self-match, so copies with nothing "
+                               "in common stay unpaired (default: 1; 0 turns it off)")
     advanced.add_argument("--flank", type=int, default=15_000,
                           help="bp added on both sides of each paired copy (default: 15000)")
     advanced.add_argument("--clear-ratio", type=float, default=0.9,
@@ -148,7 +153,8 @@ def main(argv=None):
                                  "-t", str(work / "r.kcells.fa"), "-o", str(work / "dp"),
                                  "--max-occurrence", str(args.max_occurrence),
                                  "--top-cells", str(args.top_cells), "--gap-factor", "0.1",
-                                 "--pair-score", "log", "-T", str(args.threads)],
+                                 "--pair-score", "log", "-T", str(args.threads)]
+                                + (["--pair-mismatch", str(args.pair_mismatch)] if args.pair_mismatch else []),
                                 stdout=handle, stderr=subprocess.STDOUT)
     if result.returncode:
         raise SystemExit(f"BlockMatchDP failed; see {work / 'BlockMatchDP.log'}")

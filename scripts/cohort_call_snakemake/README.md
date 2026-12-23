@@ -169,10 +169,13 @@ python /path/to/minsetref/LinGraph.py graph -G graph -O cohort_calls --merge-onl
 ```
 
 This reads existing per-sample VCFs and writes separate `cohort.sv.vcf`, `cohort.indel.vcf`, and `cohort.snp.vcf` files in `cohort_calls/`.
-Insertions of at least 10 kb that one haplotype carries are written to
-`cohort.sv.10Ksingleton.vcf` instead of `cohort.sv.vcf` (together they are the
-whole SV merge); GFA export reads `cohort.sv.vcf`. `--large-singleton-size BP`
-changes the size, `0` keeps them in `cohort.sv.vcf`.
+Insertions of at least 10 kb that one haplotype carries, called between
+alignments (the carrier has no PA name: `ALLELENAME` is `.`) or chain-placed
+(`PACLASS=consecutivedup`, with or without a PA name), are written, with
+every row nested in them (SV, indel and SNP rows), to `cohort.unusesingleton.vcf`
+instead of `cohort.sv.vcf`, `cohort.indel.vcf` and `cohort.snp.vcf` (all four
+files together are the whole merge); GFA export reads the three cohort files.
+`--large-singleton-size BP` changes the size, `0` keeps them in the cohort files.
 It does not rebuild the graph, recall samples, or export GFA. An existing
 `cohort_calls/inputs/mergevcf.list` is preferred; otherwise saved sample metadata
 or `samples/NAME/NAME.vcf` supplies the inputs. No reference FASTA is needed for

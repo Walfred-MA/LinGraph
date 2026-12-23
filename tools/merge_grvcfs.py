@@ -99,7 +99,7 @@ def parse_args(argv=None):
     parser.add_argument('--svcutoff', type=int, default=20, help='SV size cutoff (default: 20)')
     parser.add_argument('--merge-distance', type=int, default=500)
     parser.add_argument('--size-similarity', type=float, default=.5)
-    parser.add_argument('--sequence-similarity', type=float, default=.5)
+    parser.add_argument('--sequence-similarity', type=float, default=.7)
     parser.add_argument('--partial-merge', action='store_true',
                         help='no size cutoff, and an --exact move maps at least 50%% of the shorter of '
                              'its allele and the row\'s (default: of the row\'s); an insertion '
@@ -121,9 +121,12 @@ def parse_args(argv=None):
                         help='retain full-locus duplication parent insertions')
     parser.add_argument('--large-singleton-size', type=int,
                         default=cohort_vcf_merge.LARGE_SINGLETON_SIZE, metavar='BP',
-                        help='publish the insertions of at least BP that one haplotype carries (NSUP=1) '
-                             'to cohort.sv.<BP>singleton.vcf (10Ksingleton for 10000) instead of '
-                             f'cohort.sv.vcf; 0 keeps them (default {cohort_vcf_merge.LARGE_SINGLETON_SIZE})')
+                        help='publish the insertions and deletions of at least BP that one haplotype carries (NSUP=1) '
+                             'without a PA name (FORMAT/ALLELENAME ".": called between alignments) '
+                             'or at an inferred position (PACLASS consecutivedup or anchorplaced), '
+                             'and every row nested in them, '
+                             'to cohort.unusesingleton.vcf instead of cohort.sv/indel/snp.vcf; 0 keeps them '
+                             f'(default {cohort_vcf_merge.LARGE_SINGLETON_SIZE})')
     parser.add_argument('--keep-merge-tmpdir', action='store_true',
                         help='keep OUTPUT/tmp/merge_only after the merged files are written')
     slurm = parser.add_argument_group('Slurm (each stage as a job; default: local, one stage at a time)')

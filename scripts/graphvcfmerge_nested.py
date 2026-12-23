@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Nested alignment refinement with a killable two-hour cluster deadline."""
+"""Shared largest-template grouping with a killable nested cluster deadline."""
 from __future__ import annotations
 
 import atexit
@@ -266,7 +266,7 @@ atexit.register(close_session)
 
 def refine_nested(members, sequences, row_ids, context, pooled_map=None, workers=1,
                   alignment_scheduler=None):
-    """Try alignment first; only expiry, not no-hit/error, triggers KmerMatch."""
+    """Use top-level grouping; only deadline expiry triggers Kmer-first restart."""
     global _session, _owner, _finalizer
     if len(members) == 1:
         return [(members[0], [members[0] + (None,)])]
@@ -283,12 +283,7 @@ def refine_nested(members, sequences, row_ids, context, pooled_map=None, workers
         _session = AlignmentSession()
         _owner = os.getpid()
         _finalizer = Finalize(None, close_session, exitpriority=10)
-    # Do not serialize the cohort manifest for each small derived cluster.
-    alignment_context = {key: context[key] for key in
-                         ("size_similarity", "sequence_similarity", "winnowmap", "meryl", "kmermatch", "nested_path_id")
-                         if key in context}
-    alignment_context["legacy_fast"] = True
-    alignment_context["records_dir"] = str(_session.root)
+    alignment_context = _alignment_context(context, _session.root)
     loaded_sequences = list(sequences)
     if len(loaded_sequences) != len(members):
         raise ValueError("nested sequence/member count mismatch")
@@ -302,7 +297,7 @@ def refine_nested(members, sequences, row_ids, context, pooled_map=None, workers
         print(f"[merge:nested-fallback] path={context.get('nested_path_id', 'unknown')} "
               f"cluster at {members[0][0]} "
               f"({len(members)} members) exceeded {seconds:g}s; alignment process group "
-              f"killed; restarting this cluster with KmerMatch >=0.5 and mappy ({workers} worker(s))",
+              f"killed; restarting this cluster with KmerMatch >=0.7 and mappy ({workers} worker(s))",
               file=sys.stderr, flush=True)
         from graphvcfmerge_kmer import refine_kmer_first
         return refine_kmer_first(
@@ -313,62 +308,36 @@ def refine_nested(members, sequences, row_ids, context, pooled_map=None, workers
         raise
 
 
-def _bodies_task(payload):
-    import graphvcfmerge as merger
-    import graphreftovcf as core
-    group_number, representative_sequence, candidates, context = payload
-    sequences = [representative_sequence] + [seq for _, seq in candidates]
-    bodies = merger._final_member_bodies(list(range(len(sequences))), 0, sequences, core, context)
-    return group_number, [(index, bodies[slot + 1]) for slot, (index, _) in enumerate(candidates)]
+def _alignment_context(context, root):
+    """Keep recursive requests small while preserving the cohort-wide cap."""
+    compact = {key: context[key] for key in
+               ('size_similarity', 'sequence_similarity', 'kmermatch', 'nested_path_id')
+               if key in context}
+    compact['input_vcf_count'] = (len(context['input_paths']) if 'input_paths' in context
+                                  else int(context['input_vcf_count']))
+    compact['records_dir'] = str(root)
+    return compact
 
 
 def _refine_shared(members, sequences, row_ids, context, scheduler):
-    """Ordered grouping with alignments/fallbacks using the same global slots."""
-    import graphvcfmerge as merger
-    import graphreftovcf as core
+    """Top-level grouping rules executed through the shared alignment slots."""
+    from graphvcfmerge_kmer import refine_loaded
     from graphvcfmerge_scheduler import ClusterTimeout
     seconds = float(context.get('nested_cluster_timeout', NESTED_CLUSTER_SECONDS))
     path = context.get('nested_path_id', 'unknown')
     sequences = list(sequences)
     if len(sequences) != len(members):
         raise ValueError('nested sequence/member count mismatch')
-    alignment_context = {key: context[key] for key in
-                         ('size_similarity', 'sequence_similarity', 'winnowmap', 'meryl',
-                          'kmermatch', 'nested_path_id') if key in context}
-    alignment_context.update(legacy_fast=True, records_dir=str(scheduler.root))
+    alignment_context = _alignment_context(context, scheduler.root)
     try:
         with scheduler.group(path, seconds) as service:
-            groups = merger._nearest_online_subclusters(
-                members, sequences, row_ids, core, alignment_context,
-                alignment_service=service,
-            )
-            representatives = [merger._current_representative_index(group, members, row_ids)
-                               for group in groups]
-            bodies = [{rep: None} for rep in representatives]
-            total = sum(len(group) - 1 for group in groups)
-            chunk = max(1, min(64, -(-total // (scheduler.workers * 4))))
-
-            def tasks():
-                for number, (group, rep) in enumerate(zip(groups, representatives)):
-                    batch, bases = [], len(sequences[rep])
-                    for index in group:
-                        if index != rep:
-                            sequence = sequences[index]
-                            if batch and (len(batch) >= chunk or bases + len(sequence) > 1024 * 1024):
-                                yield number, sequences[rep], batch, alignment_context
-                                batch, bases = [], len(sequences[rep])
-                            batch.append((index, sequence))
-                            bases += len(sequence)
-                    if batch:
-                        yield number, sequences[rep], batch, alignment_context
-
-            for number, results in service.map(_bodies_task, tasks()):
-                bodies[number].update(results)
             service.check()
-            return [(members[rep], sorted(
-                (members[i] + (bodies[number][i],) for i in group),
-                key=lambda member: (member[0], member[1], member[2], member[4]),
-            )) for number, (group, rep) in enumerate(zip(groups, representatives))]
+            refined = refine_loaded(
+                members, sequences, row_ids, alignment_context,
+                service.map, scheduler.workers,
+            )
+            service.check()
+            return refined
     except ClusterTimeout:
         # Exiting the group has already killed/reaped only its active tasks.
         print(f'[merge:nested-fallback] path={path} cluster at {members[0][0]} '
@@ -382,36 +351,19 @@ def _refine_shared(members, sequences, row_ids, context, scheduler):
 
 
 def _aligned_groups(payload):
+    """Standalone nested worker: the same initial groups, then bridge pass."""
     import graphvcfmerge as merger
-    import graphreftovcf as core
+    from graphvcfmerge_kmer import refine_loaded
     members, sequences, row_ids, context, workers = payload
-    groups = merger._nearest_online_subclusters(members, sequences, row_ids, core, context)
-    representatives = [merger._current_representative_index(group, members, row_ids) for group in groups]
-    bodies = [{rep: None} for rep in representatives]
-    total = sum(len(group) - 1 for group in groups)
-    chunk = max(1, min(64, -(-total // (max(1, workers) * 4))))
-    tasks = []
-    for number, (group, rep) in enumerate(zip(groups, representatives)):
-        pending = [index for index in group if index != rep]
-        for start in range(0, len(pending), chunk):
-            tasks.append((number, sequences[rep], [(i, sequences[i]) for i in pending[start:start + chunk]], context))
-    if workers > 1 and len(tasks) > 1:
-        # Legacy standalone callers may request an inner pool. Main multi-core
-        # nested rounds use _refine_shared and never enter this branch.
-        with merger.mp_context().Pool(min(workers, len(tasks))) as pool:
-            for number, results in pool.imap_unordered(_bodies_task, tasks, chunksize=1):
-                bodies[number].update(results)
-    else:
-        for task in tasks:
-            number, results = _bodies_task(task)
-            bodies[number].update(results)
-    refined = []
-    for number, (group, rep) in enumerate(zip(groups, representatives)):
-        chosen = sorted((members[i] + (bodies[number][i],) for i in group),
-                        key=lambda member: (member[0], member[1], member[2], member[4]))
-        refined.append((members[rep], chosen))
-    merger._truvari_seqsim_cached.cache_clear()
-    return refined
+    try:
+        if workers > 1 and len(members) > 1:
+            # Main multi-core nested rounds use the shared scheduler instead.
+            with merger.mp_context().Pool(min(workers, len(members))) as pool:
+                return refine_loaded(members, sequences, row_ids, context,
+                                     pool.map, workers)
+        return refine_loaded(members, sequences, row_ids, context)
+    finally:
+        merger._truvari_seqsim_cached.cache_clear()
 
 
 def worker(root):

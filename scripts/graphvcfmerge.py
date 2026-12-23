@@ -6,11 +6,12 @@ per-sample VCFs are read in parallel into sample-private, per-CHROM shards;
 the shards are then clustered by locus and emitted as one multi-sample SV VCF.
 SUB calls are decomposed into INS and DEL components. Within each coordinate/
 size-linked INS cluster, the longest remaining sequence becomes a template.
-Alignment-first partitioning uses a sparse KmerMatch fallback. Accepted members
-then test each later group's closest size-eligible KmerMatch member (cosine
->=0.5); passing alignment merges the whole group. Moved members receive CIGARs
-on the surviving template. Nested online grouping uses the same later-group
-selection after its first match. DEL calls use size/reference distance. Internal variant candidates
+Top-level and nested grouping try the representative, closest-size member, then
+closest-position member, with a shared per-sequence input-VCF-count budget.
+After all initial groups are formed, accepted members test each later group's
+closest size-eligible KmerMatch member (cosine >=0.7); passing alignment merges
+the whole group. Moved members receive CIGARs on the surviving template.
+DEL calls use size/reference distance. Internal variant candidates
 can be extracted from the resulting CIGARs and called on derived paths. This keeps
 total input size on disk rather than retaining the whole cohort in RAM.
 Nested paths submit independent alignments to one bounded CPU pool per round.
@@ -1017,7 +1018,7 @@ def write_vcf_header(handle, meta_lines: Sequence[str], sample_names: Sequence[s
                 f'Description="{description}">\n'
             )
     if kmer_method:
-        handle.write('##graphvcfmergeInsertionMethod="top-level clusters: longest-template alignment then sparse closest-size/closest-coordinate KmerMatch fallback; top-level and nested groups: each accepted query tests the closest member of every later group, with size gate before scoring and canonical 31-mer KmerMatch cosine >=0.5 with repeat-score 1/n before alignment; passing groups are unioned and moved members receive final-template CIGARs; size and alignment cutoffs use configured values (default 0.5); pairs <=50bp use direct comparison for selection; nested clusters exceeding 7200s restart Kmer-first with template alignment and later-group bridging"\n')
+        handle.write('##graphvcfmergeInsertionMethod="top-level and nested clusters: largest sequence first; initial probes try representative, closest-size member, then closest-coordinate member; both layers share an input-VCF-count budget per sequence; bridging runs after initial groups are built; top-level and nested groups: each accepted query tests the closest member of every later group, with size gate before scoring and canonical 31-mer KmerMatch cosine >=0.7 with repeat-score 1/n before alignment; passing groups are unioned and moved members receive final-template CIGARs; size and alignment cutoffs use configured values (defaults 0.5 and 0.7 respectively); pairs <=50bp use direct comparison for selection; nested clusters exceeding 7200s restart Kmer-first with template alignment and later-group bridging"\n')
     handle.write(f"##source=merge_locus_vcfs_{mode}\n")
     handle.write("\t".join(["#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO", "FORMAT"] + list(sample_names)) + "\n")
 
@@ -3485,6 +3486,22 @@ def _contig_order(meta_lines: Sequence[str]) -> Dict[str, int]:
 _FAST_COLS = 5
 _FAST_PACK = struct.Struct("<5I")
 _FAST_KINDS = ("IC", "DC", "IU", "DU")
+# Insertions at an inferred position are their own set: chain-placed
+# (INFO/PACLASS consecutivedup: consecutive source-locus pieces joined and
+# placed by the query walk) and rescued (anchorplaced: unmapped sequence
+# inserted at the point GenomeLift gave its PA). They are grouped only with
+# each other, never with other insertions: their certain records have their
+# own kind, IK, linked apart from IC (_fast_link_segments_task), and the
+# --exact stages that move a row's samples onto another row test the class
+# (_exact_merge_recurrent, _exact_place_leftovers, _exact_merge_leftover_rows).
+_CHAIN_PLACED_CLASS = "consecutivedup"
+_LIFT_PLACED_CLASS = "anchorplaced"
+_APART_CLASSES = (_CHAIN_PLACED_CLASS, _LIFT_PLACED_CLASS)
+
+
+def _is_chain_placed(observation) -> bool:
+    """The record belongs to the set that is merged apart (see above)."""
+    return getattr(observation, "pa_class", "primary") in _APART_CLASSES
 _FAST_U32_LIMIT = 2 ** 32
 _FAST_FILE_ID_STRIDE = 2 ** 38
 
@@ -3791,6 +3808,8 @@ def _fast_scan_input_task(
                 kind = (
                     "I" if observation.svtype == "INS" else "D"
                 ) + ("U" if observation.uncertain else "C")
+                if kind == "IC" and _is_chain_placed(observation):
+                    kind = "IK"
                 by_chrom.setdefault(
                     (observation.chrom, kind), bytearray(),
                 ).extend(
@@ -4227,6 +4246,19 @@ def _fast_sort_chrom_task(
         matrix, ranges = _fast_load_chrom_columns(
             records_dir, sections_by_file, kind,
         )
+        chain_start = None
+        if key == "INS":
+            # Chain-placed insertions follow the others in the matrix; the
+            # first of them is saved for the link tasks.
+            chain_matrix, chain_ranges = _fast_load_chrom_columns(
+                records_dir, sections_by_file, "IK",
+            )
+            if chain_matrix.shape[0]:
+                chain_start = matrix.shape[0]
+                ranges = ranges + [
+                    (start + chain_start, f) for start, f in chain_ranges
+                ]
+                matrix = np.concatenate([matrix, chain_matrix])
         count = matrix.shape[0]
         starts = np.asarray(
             [start for start, _f in ranges], dtype=np.int64,
@@ -4270,6 +4302,10 @@ def _fast_sort_chrom_task(
         )
         np.save(base + ".matrix.npy", matrix)
         np.save(base + ".order.npy", order_np)
+        if chain_start is not None:
+            np.save(base + ".chain.npy", np.asarray([chain_start], dtype=np.int64))
+        elif os.path.exists(base + ".chain.npy"):
+            os.remove(base + ".chain.npy")
         meta[key] = (base, count, segments, ranges)
     return chrom, meta
 
@@ -4295,6 +4331,11 @@ def _fast_link_segments_task(
         [f for _s, f in ranges], dtype=np.int64,
     )
     type_term = 1 if key == "DEL" else 2
+    # Rows from here on in the matrix are chain-placed insertions.
+    chain_start = (
+        int(np.load(base + ".chain.npy")[0])
+        if os.path.exists(base + ".chain.npy") else None
+    )
     flat_rows: list = []
     lengths: list = []
     min_pos_keys: list = []
@@ -4306,14 +4347,33 @@ def _fast_link_segments_task(
         seg_end_col = sub[:, 1].tolist()
         seg_size = sub[:, 2].tolist()
         seg_count = seg_end - seg_start
-        clusters = _fast_link_rows(
-            seg_pos, seg_end_col, seg_size,
-            distance, size_similarity, key == "INS",
-            label=(
-                f"{chrom} {key}" if seg_count >= 2_000_000 else ""
-            ),
-            exact_below=int(context["minsvsize"]),
-        )
+        label = f"{chrom} {key}" if seg_count >= 2_000_000 else ""
+        chain = rows >= chain_start if chain_start is not None else None
+        if chain is None or not chain.any() or chain.all():
+            clusters = _fast_link_rows(
+                seg_pos, seg_end_col, seg_size,
+                distance, size_similarity, key == "INS",
+                label=label,
+                exact_below=int(context["minsvsize"]),
+            )
+        else:
+            # The two classes are linked apart (each keeps the segment's
+            # order); clusters come back in the order one call gives them,
+            # by first member.
+            clusters = []
+            for picked in (np.nonzero(~chain)[0].tolist(), np.nonzero(chain)[0].tolist()):
+                clusters.extend(
+                    [picked[member] for member in members]
+                    for members in _fast_link_rows(
+                        [seg_pos[i] for i in picked],
+                        [seg_end_col[i] for i in picked],
+                        [seg_size[i] for i in picked],
+                        distance, size_similarity, key == "INS",
+                        label=label,
+                        exact_below=int(context["minsvsize"]),
+                    )
+                )
+            clusters.sort(key=lambda members: members[0])
         seg_files = range_files[np.maximum(0, np.searchsorted(
             range_starts, rows, side="right",
         ) - 1)]
@@ -5014,7 +5074,7 @@ def _nearest_online_subclusters(
     context: dict,
     alignment_service=None,
 ) -> List[List[int]]:
-    """Build insertion subclusters in stable reference-coordinate order.
+    """Build insertion subclusters in stable largest-sequence-first order.
 
     In the default fast mode an incoming sequence probes the current template,
     closest-size member, then closest-coordinate size-eligible member in every
@@ -5022,15 +5082,15 @@ def _nearest_online_subclusters(
     member, then one closest 21-mer cosine member on failure.  Duplicate picks
     are skipped. After the first success, each later group is tested only
     against its closest size-eligible canonical 31-mer KmerMatch member, with
-    cosine >=0.5. Every passed group is unioned with the same incoming member.
+    cosine >=0.7. Every passed group is unioned with the same incoming member.
     """
     size_threshold = float(context["size_similarity"])
     sequence_threshold = float(context["sequence_similarity"])
     cosine_threshold = 0.7 * size_threshold
     load_order = sorted(range(len(members)), key=lambda index: (
-        members[index][0], members[index][1],
-        row_ids.get(members[index][4], ""), members[index][4], index,
-    ))
+        len(sequences[index]), -members[index][0],
+        row_ids.get(members[index][4], ""), -members[index][4], -index,
+    ), reverse=True)
     load_rank = {
         member_index: rank for rank, member_index in enumerate(load_order)
     }
@@ -5165,12 +5225,8 @@ def _nearest_online_subclusters(
                 # all of its prior members again for every new sequence.
                 passed[0]["members"].append(member_index)
                 bisect.insort(passed[0]["by_size"], this_size_entry)
-                # Incremental: the template is the first maximum of the
-                # members in load order, so comparing it with the newcomer
-                # gives the same result as rescanning every member.
-                passed[0]["template"] = _current_representative_index(
-                    (passed[0]["template"], member_index), members, row_ids,
-                )
+                # Largest-first loading means the existing template remains
+                # the longest extracted sequence, including deterministic ties.
                 continue
             passed_ids = {id(group) for group in passed}
             merged_members = list(heapq.merge(
@@ -5195,14 +5251,8 @@ def _nearest_online_subclusters(
             groups.insert(first_slot, {
                 "members": merged_members,
                 "by_size": merged_sizes,
-                # Each group's template is its first maximum in load order;
-                # the merged group's is the first maximum of those (and of
-                # the newcomer), as a rescan of merged_members would find.
-                "template": _current_representative_index(
-                    sorted((group["template"] for group in passed),
-                           key=load_rank.__getitem__) + [member_index],
-                    members, row_ids,
-                ),
+                # Members stay sorted by largest-first load rank after union.
+                "template": merged_members[0],
                 "created": created,
             })
     finally:
@@ -5297,9 +5347,7 @@ def _nearest_refine_loaded_cluster(
     )
     refined = []
     for group in groups:
-        representative_index = _current_representative_index(
-            group, members, row_ids,
-        )
+        representative_index = group[0]  # largest extracted sequence first
         bodies = _final_member_bodies(
             group, representative_index, sequences, core, context,
         )
@@ -5371,7 +5419,7 @@ def _fast_refine_task(
     The matrix is opened once per task, but member rows and insertion sequences
     are materialized and released one cluster at a time.  Pending clusters in
     the batch remain only compact row-index arrays.
-    INS members use alignment-first refinement with one sparse fallback.
+    INS members probe the template, closest size, then closest coordinate.
     DEL templates retain the direct size gate.
     """
     svtype, first_cluster_index, clusters = args
@@ -5601,7 +5649,7 @@ def _nearest_refine_giant(
     pooled_map_async_iter,
     workers: int,
 ) -> list:
-    """Coordinate-ordered fast refinement for a giant insertion cluster.
+    """Largest-first fast refinement for a giant insertion cluster.
 
     Giant clusters have already been removed from the ordinary process pool
     and are handled one by one.  They deliberately use the bounded
@@ -5641,9 +5689,7 @@ def _nearest_refine_giant(
         )
         refined = []
         for group in online_groups:
-            representative_index = _current_representative_index(
-                group, members, row_ids,
-            )
+            representative_index = group[0]  # largest extracted sequence first
             representative_locator = locators[representative_index]
             bodies: Dict[int, Optional[str]] = {representative_index: None}
             candidate_indexes = [
@@ -5972,6 +6018,22 @@ def _exact_with(item, **changes):
     return types.SimpleNamespace(**{**vars(item), **changes})
 
 
+def _exact_deletion_on_row(member, representative, query_start, query_end):
+    """Canonical deletion metadata after moving onto an exact row.
+
+    Retained query bases are encoded by nested insertions, not by the old
+    deletion length. Keeping the old SIZE/CIGAR would describe a different
+    reference span when this exact VCF is read again.
+    """
+    size = abs(representative.size)
+    changes = dict(pos=representative.pos, end=representative.pos + size,
+                   size=size, sequence="", cigar=f">{size}D",
+                   qry_start=query_start, qry_end=query_end)
+    if hasattr(member, "ref") and hasattr(representative, "ref"):
+        changes["ref"] = representative.ref
+    return _exact_with(member, **changes)
+
+
 def _exact_window(w0, w1, sample, chrom, exact, path_sequence, strand=""):
     """Reference (top level) or parent-path (nested) bases of [w0, w1);
     None when uncovered (top level) or outside the parent path. Top level,
@@ -6287,8 +6349,7 @@ def _exact_realign_deletion(member, representative, exact, core, path_sequence=N
         if e_m > e_r:
             flank_edits.append(("DEL", e_r, e_m, "", *query_interval(b, b)))
         span = query_interval(*((a - before, a) if before else (b, b + after)))
-        moved = _exact_with(member, pos=s_r, end=representative.end,
-                            qry_start=span[0], qry_end=span[1])
+        moved = _exact_deletion_on_row(member, representative, *span)
         return moved, (nested, flank_edits, (qa, qb))
 
     if others:
@@ -6314,8 +6375,7 @@ def _exact_realign_deletion(member, representative, exact, core, path_sequence=N
         kept = window[f0:f1]
         offset = 0 if s_m >= s_r else e_r - s_r
         span = query_interval(f0, f1)
-        moved = _exact_with(member, pos=s_r, end=representative.end,
-                            qry_start=span[0], qry_end=span[1])
+        moved = _exact_deletion_on_row(member, representative, *span)
         return moved, ([(offset, kept, *span)] if kept else [], flank_edits, (qa, qb))
 
     if (len(window) < len(left) + len(right)
@@ -6344,10 +6404,7 @@ def _exact_realign_deletion(member, representative, exact, core, path_sequence=N
         f0 = s_r - w0 if s_m > s_r else point
         f1 = point + max(0, e_r - e_m)
         span = query_interval(f0, f1)
-        moved = _exact_with(
-            member, pos=s_r, end=representative.end,
-            qry_start=span[0], qry_end=span[1],
-        )
+        moved = _exact_deletion_on_row(member, representative, *span)
         return moved, (nested, flank_edits, (qa, qb))
     kept = window[len(left):len(window) - len(right)]
 
@@ -6362,10 +6419,7 @@ def _exact_realign_deletion(member, representative, exact, core, path_sequence=N
         for offset, bases, start in pieces if bases
     ]
     span = query_interval(len(left), len(left) + len(kept))
-    moved = _exact_with(
-        member, pos=s_r, end=representative.end,
-        qry_start=span[0], qry_end=span[1],
-    )
+    moved = _exact_deletion_on_row(member, representative, *span)
     return moved, ((nested, [], (qa, qb)) if flank_gaps else nested)
 
 
@@ -6470,17 +6524,30 @@ def _exact_split_shifted(row_id, observations, rep_slot, bodies, exact, decision
     return groups
 
 
-def _exact_flank_observation(member, edit, exact):
-    """One flank gap of a moved member as an observation of its sample."""
+def _exact_flank_observation(member, edit, exact, chain_spans=None):
+    """One flank gap of a moved member as an observation of its sample.
+
+    It is a new call (PACLASS primary), except an insertion whose bases come
+    from a chain-placed record of the sample (chain_spans: the query
+    intervals of those records; by default the member's own when it is
+    chain-placed): that one stays chain-placed, so it is still grouped only
+    with chain-placed insertions."""
     kind, start, end, bases, query_start, query_end = edit
     size = end - start if kind == "DEL" else len(bases)
     anchor = _exact_fetch(exact["references"], member.chrom, start - 1, start) if start else None
+    if chain_spans is None:
+        chain_spans = (((member.qry_start, member.qry_end, member.pa_class),)
+                       if _is_chain_placed(member) else ())
+    # The class (consecutivedup / anchorplaced) of the record its bases come from.
+    chain = None if kind == "DEL" else next(
+        (span_class for span_start, span_end, span_class in chain_spans
+         if query_start < span_end and span_start < query_end), None)
     return dataclasses.replace(
         member, pos=start, end=end if kind == "DEL" else start,
         ref=(anchor or "N").upper(), alt=f"<{kind}>", info_text="",
         svtype=kind, size=size, sequence=bases, qry_start=query_start,
         qry_end=query_end, cigar=f">{size}D" if kind == "DEL" else f">{size}I",
-        pa_class="primary",
+        pa_class=chain or "primary",
     )
 
 
@@ -7036,8 +7103,11 @@ def _exact_round_merge_recurrent(groups, decisions, candidates, path_sequence, e
                                  reasons):
     """--merge-recurrent at the end of one nested round on one path, before
     its flank SVs are placed: the top level's rule (_exact_merge_recurrent)
-    on this round's insertion groups, in path coordinates. A group merged
-    into a longer one disappears (its members _RECURRENT_MERGED, moved into
+    on this round's insertion groups, in path coordinates. The largest
+    remaining representative takes eligible shorter groups first, then the
+    next largest unmerged group becomes the template. A consumed group is
+    never tested against another template. A group merged into a longer
+    one disappears (its members _RECURRENT_MERGED, moved into
     the longer group's "__extra__"; its separated and flank rows stay). A
     member this round moved onto the group is shifted from its own
     breakpoint instead, that move's flank SVs and SNP records taken back;
@@ -7106,20 +7176,28 @@ def _exact_round_merge_recurrent(groups, decisions, candidates, path_sequence, e
         reasons["recurrent_members_moved"] += len(results)
         return None
 
-    # Longest first; ties by position and group, so every run takes the same order.
+    # Finish one largest template before selecting the next unmerged one,
+    # as in top-level recurrent merging. Failed moves remain eligible for
+    # later templates; successful moves remove the whole group immediately.
     order = sorted(heads, key=lambda item: (-candidates[item[1]][3], candidates[item[1]][1],
                                             item[0]))
-    alive_starts: List[int] = []
-    alive: List[tuple] = []          # (start, number), sorted by start
-    for number, pick in order:
-        candidate = candidates[pick]
-        size = candidate[3]
-        reach = min(_EXACT_MOVEMENT_MAX - 1, int(_EXACT_MOVEMENT_SHARE * size))
-        best = None
-        for _start, target_number in alive[
-                bisect.bisect_left(alive_starts, candidate[1] - reach):
-                bisect.bisect_right(alive_starts, candidate[1] + reach)]:
-            target = candidates[groups[target_number][1]]
+    rank = {number: index for index, (number, _pick) in enumerate(order)}
+    nearby = sorted((candidates[pick][1], number, pick) for number, pick in heads)
+    starts = [entry[0] for entry in nearby]
+    remaining = set(rank)
+    for target_number, target_pick in order:
+        if target_number not in remaining:
+            continue
+        remaining.remove(target_number)
+        target = candidates[target_pick]
+        eligible = nearby[
+            bisect.bisect_right(starts, target[1] - _EXACT_MOVEMENT_MAX):
+            bisect.bisect_left(starts, target[1] + _EXACT_MOVEMENT_MAX)]
+        eligible = sorted((entry for entry in eligible if entry[1] in remaining),
+                          key=lambda entry: rank[entry[1]])
+        for _start, number, pick in eligible:
+            candidate = candidates[pick]
+            size = candidate[3]
             if target[3] <= size:
                 continue
             distance = max(abs(candidate[1] - target[1]),
@@ -7131,20 +7209,14 @@ def _exact_round_merge_recurrent(groups, decisions, candidates, path_sequence, e
                 candidate[4], target[4], cache, core, partial=True)
             if similarity < sequence_cut:
                 continue
-            key = (-similarity, distance, -target[3], target[1], target_number)
-            if best is None or key < best[0]:
-                best = (key, target_number)
-        if best is not None:
-            reason = move_group(number, best[1])
+            reason = move_group(number, target_number)
             if reason is None:
                 # Its group has no row: flank SVs are never relinked into it.
                 state["superseded"].add(pick)
                 reasons["recurrent_groups_merged"] += 1
-                continue
-            reasons[f"recurrent_group_kept_{reason}"] += 1
-        position = bisect.bisect_right(alive_starts, candidate[1])
-        alive_starts.insert(position, candidate[1])
-        alive.insert(position, (candidate[1], number))
+                remaining.remove(number)
+            else:
+                reasons[f"recurrent_group_kept_{reason}"] += 1
     for values, taken in zip((flank_owned, adds), retracted):
         if taken:
             values[:] = [value for index, value in enumerate(values) if index not in taken]
@@ -8537,7 +8609,7 @@ def _fast_process_chrom_spooled(
             f"[merge:fast] {chrom}: refining giant {svtype} cluster "
             f"{giant_index + 1}/{len(giant_jobs)} "
             f"({int(g_rows.shape[0])} member(s)) with parallel "
-            "alignment-first refinement and sparse KmerMatch fallback",
+            "largest-first representative/size/coordinate probes and KmerMatch bridging",
             file=sys.stderr,
         )
         g_matrix = np.load(g_matrix_path, mmap_mode="r")
@@ -8776,6 +8848,91 @@ class _ExactSpans:
     def overlaps(self, low, high, exclude=None):
         return any(start < high and low < end
                    for start, end in self.near(low, high) if (start, end) != exclude)
+
+
+class _ExactClaims:
+    """Reference spans of every sample's current calls, for the leftover
+    merge (_exact_merge_leftover_unit): the window of a move must hold no
+    other call of its sample. fixed: the calls that merge leaves where they
+    are (members on their rows), per sample (starts, ends, running maximum
+    end), sorted by start. spans: the calls it moves and makes (leftover SVs
+    and separated members), kept current by move(), which also logs the
+    change for a worker's copy to be replayed in the parent."""
+
+    def __init__(self, spans=None):
+        self.fixed: Dict[int, tuple] = {}
+        self.spans: Dict[int, _ExactSpans] = defaultdict(_ExactSpans)
+        self.log: List[tuple] = []
+        self.lock = threading.Lock()
+        for sample, found in (spans or {}).items():
+            for span in found:
+                self.spans[sample].add(*span)
+
+    def fix(self, sample, starts, ends):
+        starts, ends = np.asarray(starts, dtype=np.int64), np.asarray(ends, dtype=np.int64)
+        order = np.argsort(starts, kind="stable")
+        starts, ends = starts[order], ends[order]
+        self.fixed[sample] = (starts, ends, np.maximum.accumulate(ends))
+
+    def _fixed_range(self, sample, low, high):
+        """Indexes of the fixed spans that may meet [low, high]."""
+        starts, _ends, reach = self.fixed[sample]
+        return (int(np.searchsorted(reach, low, side="left")),
+                int(np.searchsorted(starts, high, side="right")))
+
+    def touches(self, sample, w0, w1, exclude=None):
+        """Another call of the sample inside the window [w0, w1) (a point
+        counts strictly inside, as _ExactSpans.touches); exclude: the span
+        of the call that moves."""
+        if sample in self.fixed:
+            starts, ends, _reach = self.fixed[sample]
+            first, last = self._fixed_range(sample, w0, w1)
+            if any((w0 < start < w1) if start == end else (start < w1 and w0 < end)
+                   for start, end in zip(starts[first:last].tolist(), ends[first:last].tolist())):
+                return True
+        spans = self.spans.get(sample)
+        return spans is not None and spans.touches(w0, w1, exclude)
+
+    def move(self, sample, old, new, added=(), log=True):
+        """The sample's call at old is now at new, with new calls at added."""
+        with self.lock:
+            spans = self.spans[sample]
+            spans.remove(*old)
+            spans.add(*new)
+            for span in added:
+                spans.add(*span)
+        if log:
+            self.log.append((sample, old, new, tuple(added)))
+
+    def replay(self, log):
+        for sample, old, new, added in log:
+            self.move(sample, old, new, added, log=False)
+
+    def subset(self, wanted):
+        """{sample: [span]} of the spans that may meet the wanted
+        {sample: [(low, high)]} ranges, each span once."""
+        output = {}
+        with self.lock:
+            for sample, ranges in wanted.items():
+                found = []
+                if sample in self.fixed:
+                    starts, ends, _reach = self.fixed[sample]
+                    picked = set()
+                    for low, high in ranges:
+                        picked.update(range(*self._fixed_range(sample, low, high)))
+                    found.extend((int(starts[index]), int(ends[index])) for index in sorted(picked))
+                spans = self.spans.get(sample)
+                if spans is not None:
+                    picked = set()
+                    for low, high in ranges:
+                        picked.update(range(
+                            bisect.bisect_left(spans.starts, low - spans.longest),
+                            bisect.bisect_right(spans.starts, high)))
+                    found.extend((spans.starts[index], spans.ends[index])
+                                 for index in sorted(picked))
+                if found:
+                    output[sample] = found
+        return output
 
 
 class _ExactLocks:
@@ -9321,7 +9478,7 @@ def _exact_calls_score(window_length, shifted_edits, snp_count):
     return matches - 4 * snp_count - 4 * opens - gap_bases
 
 
-def _exact_realign_interval(chrom, exact, item, cache, core):
+def _exact_realign_interval(chrom, exact, item, cache, core, preferred=None):
     """Realign one sample's merged interval against one template: the
     reference with the sample's records at their rows' breakpoints, each
     shifted member as its row's representative allele and every other record
@@ -9330,7 +9487,10 @@ def _exact_realign_interval(chrom, exact, item, cache, core):
     (_exact_body_score vs _exact_calls_score) and every moved allele maps at
     least 50% of its row's allele. Returns (key, None, reason) when the interval is
     left unchanged, else (key, decisions {ref: decision}, leftover SV
-    observations, SNP drops, SNP adds, counts)."""
+    observations, SNP drops, SNP adds, counts). With preferred, try that
+    member before unprotected anchors: conflicting calls are reconstructed
+    as leftover/nested edits by the same whole-window alignment. Protected
+    representatives still have priority and must remain unchanged."""
     key, file_index, w0, w1, records = item
     refs = sorted({record[0] for record in records} | {record[2] for record in records})
     fetched = _fast_fetch_observations(refs)
@@ -9376,6 +9536,8 @@ def _exact_realign_interval(chrom, exact, item, cache, core):
     # already placed stays out and its bases come out as leftover edits.
     order = sorted(range(len(records)), key=lambda index: (
         records[index][4], not records[index][3], -records[index][5], records[index][1], index))
+    if preferred is not None:
+        order.sort(key=lambda index: (not records[index][3], records[index][0] != preferred))
     placed = []
     for index in order:
         # A record already at its row's breakpoint keeps its own allele (as
@@ -9454,8 +9616,7 @@ def _exact_realign_interval(chrom, exact, item, cache, core):
             f0, f1 = (min(offsets), max(offsets)) if offsets else (junction, junction)
             span = query_at(f0, f1)
             nested = [(0, window[f0:f1], *span)] if f1 > f0 else []
-            moved = _exact_with(member, pos=representative.pos, end=representative.end,
-                                qry_start=span[0], qry_end=span[1])
+            moved = _exact_deletion_on_row(member, representative, *span)
             body_out = nested
             deleted = _exact_edit(representative)
             if _FAST_CONTEXT.get("partial_merge"):
@@ -9507,7 +9668,9 @@ def _exact_realign_interval(chrom, exact, item, cache, core):
         counts["superseded"] += 1
     # A leftover is a new call of this sample, not a lifted restatement of
     # the anchor record it borrows sample fields from.
-    leftovers = [_exact_with(_exact_flank_observation(anchor, edit, exact),
+    chain_spans = tuple((member.qry_start, member.qry_end, member.pa_class) for member in members
+                        if _is_chain_placed(member))
+    leftovers = [_exact_with(_exact_flank_observation(anchor, edit, exact, chain_spans),
                              liftover_category=".")
                  for edit in edits if edit[0] != "SNP"]
     # A shifted member that could not move and comes back unchanged as a
@@ -9548,9 +9711,12 @@ def _exact_realign_interval(chrom, exact, item, cache, core):
     # (matches - 4 mismatches - 4 gap opens - gap bases), and (2) every moved
     # allele maps at least 50% of its row's allele. Otherwise the movement
     # fallback (_exact_movement_interval) may still move single members.
-    shifted_edits = [_exact_edit(members[index]) for index, record in enumerate(records)
-                     if record[4]]
-    original_score = _exact_calls_score(len(window), shifted_edits, len(snps))
+    # A displaced unshifted call is no longer an exact anchor in this
+    # template. Include its original edit cost too, or a trial bridging an
+    # insertion is unfairly compared with those inserted bases as matches.
+    realigned_edits = [_exact_edit(members[index]) for index, record in enumerate(records)
+                       if record[4] or index not in placed_records]
+    original_score = _exact_calls_score(len(window), realigned_edits, len(snps))
     new_score = _exact_body_score(body, window, template)
     if new_score < original_score:
         return key, None, "worse_score"
@@ -9711,37 +9877,70 @@ def _exact_body_score_matches(body, query, template):
 
 
 def _exact_interval_task(args):
-    """Realign a batch of per-sample intervals (independent of each other)."""
+    """Resolve whole per-sample windows, trying every still-unmerged member.
+
+    A failed candidate or a partial movement must not prevent another SV
+    from being tried. Each alternative realigns the ORIGINAL whole window,
+    including other calls; never splice decisions from incompatible plans.
+    Prefer the accepted plan sharing more SV bases, then more members.
+    """
     import graphreftovcf as core
     chrom, exact, items = args
     cache: dict = {}
     output = []
     for item in items:
+        shifted = {record[0] for record in item[4] if record[4]}
+        fetched = _fast_fetch_observations(sorted(shifted))
+
+        def moved(result):
+            return {ref for ref, decision in result[1].items()
+                    if ref in shifted and decision[0] == "move"} if result[1] is not None else set()
+
+        def score(result):
+            refs = moved(result)
+            return sum(abs(fetched[ref].size) for ref in refs), len(refs)
+
+        best = (item[0], None, "not_moved")
         if _FAST_CONTEXT.get("shift") is not False:
-            # Deletions first as their row's allele plus new SVs (the forced
-            # shift; off with --no-shift): an interval whose shifted members
-            # are all deletions is realigned only when none can move that way.
+            # Keep the cheap movement fast path only when it resolves the
+            # whole window. A moved small call must not strand another SV.
             try:
                 result = _exact_movement_interval(chrom, exact, item, cache, core,
                                                   "not_moved", deletions_only=True)
             except (RuntimeError, ValueError, KeyError, IndexError):
                 result = (item[0], None, "not_moved")
             if result[1] is not None:
-                output.append(result)
-                continue
+                best = result
+                if shifted <= moved(best):
+                    output.append(best)
+                    continue
         try:
             result = _exact_realign_interval(chrom, exact, item, cache, core)
         except (RuntimeError, ValueError, KeyError, IndexError) as error:
             result = (item[0], None, f"error_{type(error).__name__}")
-        if result[1] is None and _FAST_CONTEXT.get("shift") is not False:
+        if best[1] is None or score(result) > score(best):
+            best = result
+        # Test each remaining target independently. A fixed call at its
+        # desired position can be re-expressed, whatever either call's size
+        # or type. Failure of one trial does not stop later trials.
+        for ref in sorted(shifted, key=lambda ref: (-abs(fetched[ref].size), ref)):
+            if ref in moved(best):
+                continue
+            try:
+                trial = _exact_realign_interval(chrom, exact, item, cache, core, preferred=ref)
+            except (RuntimeError, ValueError, KeyError, IndexError):
+                continue
+            if trial[1] is not None and score(trial) > score(best):
+                best = trial
+        if best[1] is None and _FAST_CONTEXT.get("shift") is not False:
             # The realignment did not keep the members on their rows: move
             # each one onto its row (insertions shifted by at most 10% of
             # their size and less than 50 bp; deletions at any distance).
             try:
-                result = _exact_movement_interval(chrom, exact, item, cache, core, result[2])
+                best = _exact_movement_interval(chrom, exact, item, cache, core, best[2])
             except (RuntimeError, ValueError, KeyError, IndexError):
                 pass
-        output.append(result)
+        output.append(best)
     return output
 
 
@@ -10031,18 +10230,18 @@ def _exact_report_rescue(chrom, candidates, shifts, plan):
 def _exact_merge_recurrent(chrom, groups, plan, leftovers, snp_records, exact, spool=None,
                            single_moves=None):
     """--merge-recurrent at the end of the top level (--exact): rows whose
-    insertion representative is at least --partial-merge-min-size are taken
-    longest first; each is tested against the longer representatives taken
-    before it that are still rows, within the movement rule of its own
-    representative (breakpoints at most 10% of its size and less than 50 bp
-    apart). The representative is aligned to each with the partial-merge
-    score (_body_similarity); the best passing one (highest similarity,
-    then nearest, then longest) takes the row: every member on the row is
+    insertion representative is at least --partial-merge-min-size are grouped
+    around the longest remaining representative. Each eligible shorter row
+    is tested against that template with the partial-merge score
+    (_body_similarity), within its own movement rule (breakpoints at most
+    10% of its size and less than 50 bp apart). A passing row is consumed
+    when every member can move; it is never tested against another template.
+    Then the longest unmerged row becomes the next template. Every member is
     force shifted onto that representative (_exact_realign_member, its
     edge I/D and mismatches as new SVs and SNPs) and the row disappears
     (plan decision _RECURRENT_MERGED; its separated and flank rows stay).
-    A row moves whole or not at all: it stays when any member cannot move,
-    and then remains a representative for shorter ones. A member the
+    A row moves whole or not at all: a failed row can try a later template
+    before becoming a representative for the remaining shorter rows. A member the
     interval realignment moved onto the row is shifted from its own
     breakpoint instead, its interval's leftovers and SNP records taken back
     (single_moves: only an interval whose one decision is that move); one
@@ -10146,43 +10345,62 @@ def _exact_merge_recurrent(chrom, groups, plan, leftovers, snp_records, exact, s
         reasons["members_moved"] += len(results)
         return None
 
-    # Longest first; ties by position and row, so every run takes the same order.
+    # Template-first, like initial insertion grouping: finish the largest
+    # remaining template before choosing the next one. Successfully consumed
+    # rows never compete as templates or search for a higher-scoring target.
+    # Ties by position and row keep both template and candidate order stable.
     order = sorted(heads, key=lambda item: (-item[1][2], item[1][0], item[0]))
-    alive_starts: List[int] = []
-    alive: List[tuple] = []          # (start, slot, rep), sorted by start
-    for slot, rep in order:
-        observation = reps[rep[3]]
-        size = rep[2]
-        reach = min(_EXACT_MOVEMENT_MAX - 1, int(_EXACT_MOVEMENT_SHARE * size))
-        best = None
-        for _start, target_slot, target_rep in alive[
-                bisect.bisect_left(alive_starts, observation.pos - reach):
-                bisect.bisect_right(alive_starts, observation.pos + reach)]:
+    rank = {slot: index for index, (slot, _rep) in enumerate(order)}
+    nearby = sorted((reps[rep[3]].pos, slot, rep) for slot, rep in heads)
+    starts = [entry[0] for entry in nearby]
+    remaining = set(rank)
+    progress = time.monotonic()
+    print(f"[merge:recurrent:start] {chrom}: {len(heads)} insertion row(s); "
+          "largest remaining template first", file=sys.stderr, flush=True)
+    for target_slot, target_rep in order:
+        if target_slot not in remaining:
+            continue
+        remaining.remove(target_slot)
+        target = reps[target_rep[3]]
+        # The absolute movement limit bounds the lookup; the candidate's
+        # own size-dependent limit and placement class are checked below.
+        candidates = nearby[
+            bisect.bisect_right(starts, target.pos - _EXACT_MOVEMENT_MAX):
+            bisect.bisect_left(starts, target.pos + _EXACT_MOVEMENT_MAX)]
+        candidates = sorted((entry for entry in candidates if entry[1] in remaining),
+                            key=lambda entry: rank[entry[1]])
+        for _start, slot, rep in candidates:
+            observation = reps[rep[3]]
+            size = rep[2]
             if target_rep[2] <= size:
                 continue
-            target = reps[target_rep[3]]
+            if _is_chain_placed(target) != _is_chain_placed(observation):
+                continue             # chain-placed rows merge only with each other
             distance = max(abs(observation.pos - target.pos),
                            abs(max(observation.pos, observation.end)
                                - max(target.pos, target.end)))
             if distance > _EXACT_MOVEMENT_SHARE * size or distance >= _EXACT_MOVEMENT_MAX:
                 continue
+            now = time.monotonic()
+            if now - progress >= 15:
+                print(f"[merge:recurrent:progress] {chrom}: template={target_slot} "
+                      f"pos={target.pos} size={target_rep[2]}; candidate={slot} "
+                      f"size={size}; remaining={len(remaining)}; "
+                      f"pairs_aligned={reasons['pairs_aligned']}; "
+                      f"rows_merged={reasons['rows_merged']}; "
+                      f"elapsed={now - started:.1f}s", file=sys.stderr, flush=True)
+                progress = now
             reasons["pairs_aligned"] += 1
             similarity, _body = _fast_pair_alignment(
                 observation.sequence, target.sequence, cache, core, partial=True)
             if similarity < sequence_cut:
                 continue
-            key = (-similarity, distance, -target_rep[2], target.pos, target_slot)
-            if best is None or key < best[0]:
-                best = (key, target_slot, target)
-        if best is not None:
-            reason = move_row(slot, best[1], best[2])
+            reason = move_row(slot, target_slot, target)
             if reason is None:
                 reasons["rows_merged"] += 1
-                continue
-            reasons[f"row_kept_{reason}"] += 1
-        position = bisect.bisect_right(alive_starts, observation.pos)
-        alive_starts.insert(position, observation.pos)
-        alive.insert(position, (observation.pos, slot, rep))
+                remaining.remove(slot)
+            else:
+                reasons[f"row_kept_{reason}"] += 1
     for values, taken in zip((leftovers, snp_records["drops"], snp_records["adds"]), retracted):
         if taken:
             values[:] = [value for index, value in enumerate(values) if index not in taken]
@@ -10251,7 +10469,7 @@ def _exact_place_leftovers(groups, plan, leftovers, reasons, exact=None, pool=No
     # members there).
     def separate_key(observation):
         return (observation.svtype, observation.pos, observation.end, observation.size,
-                observation.sequence.upper())
+                observation.sequence.upper(), _is_chain_placed(observation))
 
     separated: Dict[tuple, list] = defaultdict(list)    # key -> [(slot, samples)]
     for slot, refs in sorted(separated_refs.items()):
@@ -10260,12 +10478,44 @@ def _exact_place_leftovers(groups, plan, leftovers, reasons, exact=None, pool=No
             by_key[separate_key(separated_obs[ref])].add(separated_obs[ref].sample_index)
         for key, samples in by_key.items():
             separated[key].append((slot, samples))
+    pending = list(leftovers) + regrouped
+    # Where every sample's calls are now (_ExactClaims), so that the merge of
+    # new rows moves no call across another call of its sample: members on
+    # their rows at the representative's span, alleles already added to rows
+    # and separated members that stay, each at its own; the new rows' calls
+    # are followed as they move.
+    claims = None
+    if exact is not None:
+        claims = _ExactClaims()
+        fixed_starts: Dict[int, array] = defaultdict(lambda: array("q"))
+        fixed_ends: Dict[int, array] = defaultdict(lambda: array("q"))
+
+        def fix(samples, start, end):
+            for sample in samples:
+                fixed_starts[sample].append(start)
+                fixed_ends[sample].append(end)
+
+        for slot, svtype, rep, members in groups:
+            decisions = plan.get(slot, {})
+            span = rep_span(svtype, rep)
+            for member in (groups.members(slot) if members is None else members):
+                if decisions.get(member[3], ("keep",))[0] in ("keep", "move"):
+                    fix(sample_of_file[member[3][0]], *span)
+            for observation, _body in decisions.get("__extra__", ()):
+                fix((observation.sample_index,), *_exact_edit(observation)[:2])
+        for refs in separated_refs.values():
+            for ref in refs:
+                fix((separated_obs[ref].sample_index,), *_exact_edit(separated_obs[ref])[:2])
+        for sample in fixed_starts:
+            claims.fix(sample, fixed_starts[sample], fixed_ends[sample])
+        del fixed_starts, fixed_ends
+        for _owner, observation in pending:
+            claims.spans[observation.sample_index].add(*_exact_edit(observation)[:2])
     # The pooled ones live on in regrouped; the others only as keys above.
     del separated_obs
 
     rows: Dict[tuple, list] = {}
     row_samples: Dict[tuple, set] = {}    # key -> samples of rows[key]
-    pending = list(leftovers) + regrouped
     for _round in range(256):
         if not pending:
             break
@@ -10288,6 +10538,8 @@ def _exact_place_leftovers(groups, plan, leftovers, reasons, exact=None, pool=No
             for slot, rep, members in matching.get((observation.svtype, start, end), ()):
                 if reps[rep[3]].sequence.upper() != bases.upper():
                     continue
+                if _is_chain_placed(reps[rep[3]]) != _is_chain_placed(observation):
+                    continue         # chain-placed alleles share rows only with each other
                 if observation.sample_index in samples_in(slot, members):
                     continue
                 body = f"{len(bases)}=" if observation.svtype == "INS" else None
@@ -10309,6 +10561,8 @@ def _exact_place_leftovers(groups, plan, leftovers, reasons, exact=None, pool=No
             if placed:
                 continue
             key = (observation.svtype, start, end, bases.upper())
+            if _is_chain_placed(observation):
+                key = (*key, observation.pa_class)    # a row of its own class
             if key in rows and observation.sample_index not in row_samples[key]:
                 rows[key].append(observation)
                 row_samples[key].add(observation.sample_index)
@@ -10326,7 +10580,7 @@ def _exact_place_leftovers(groups, plan, leftovers, reasons, exact=None, pool=No
         if exact is None:
             break
         pending = _exact_merge_leftover_rows(new_rows, rows, row_samples, plan, exact, reasons,
-                                             pool)
+                                             pool, claims)
     else:
         raise RuntimeError("--exact leftover merge did not converge in 256 rounds")
     # A row represented by a separated member is a new group of its own.
@@ -10345,6 +10599,11 @@ _EXACT_LEFTOVER_TASK_ROWS = 2_000     # new rows per worker task (whole smaller 
 
 def _exact_leftover_size(key):
     return key[2] - key[1] if key[0] == "DEL" else len(key[3])
+
+
+def _exact_leftover_chain(key):
+    """Whether a new row's key (_exact_place_leftovers) is a chain-placed row's."""
+    return len(key) > 4 and key[4] in _APART_CLASSES
 
 
 def _exact_leftover_window(key, distance):
@@ -10381,7 +10640,8 @@ def _exact_leftover_neighbourhoods(order, distance):
     return output
 
 
-def _exact_merge_leftover_rows(new_rows, rows, row_samples, plan, exact, reasons, pool=None):
+def _exact_merge_leftover_rows(new_rows, rows, row_samples, plan, exact, reasons, pool=None,
+                               claims=None):
     """One round of the merge of new rows (--exact): leftover SVs and
     separated members. The round's new rows are taken in size order (the
     largest insertion or the smallest deletion first). Each is tested
@@ -10394,53 +10654,98 @@ def _exact_merge_leftover_rows(new_rows, rows, row_samples, plan, exact, reasons
     exact matches, already shared. Each sample of the row moves onto the
     first representative it passes as its allele plus new SVs
     (_exact_realign_deletion / _exact_realign_member; an insertion maps at
-    least 50% of it). An insertion stops at the first representative it
-    maps to: samples that cannot move stay on its row, which is not a
-    representative. Any other row with samples left becomes the next
+    least 50% of it). A deletion's samples that cannot move try the
+    remaining eligible representatives. An insertion row is compared with
+    one representative only, the first (largest) that passes the tests
+    before the alignment: similar or not, movable or not, its remaining
+    samples stay on their row (this stage only tidies the graph; a site
+    with hundreds of large new rows would otherwise align every pair).
+    Any row with samples left becomes the next
     representative. Rows only meet
     representatives near them, so the round is merged per neighbourhood
     (_exact_leftover_neighbourhoods), each in that same order: smaller ones
-    in the pool's workers while the parent merges the large ones. Returns
-    the new SVs, (owner, observation), for the next round, in the order one
-    pass over the round makes them."""
+    in the pool's workers while the parent merges the large ones. claims
+    (_ExactClaims): no sample moves across another of its calls; a worker
+    gets the spans near its neighbourhoods and sends back what it moved.
+    Returns the new SVs, (owner, observation), for the next round, in the
+    order one pass over the round makes them."""
     import graphreftovcf as core
     distance = int(_FAST_CONTEXT["merge_distance"])
     owners = {key: owner for owner, key in new_rows}
-    by_type: Dict[str, list] = defaultdict(list)
+    # Chain-placed rows (_exact_leftover_chain) are merged apart from the
+    # others of their type: after them, with ranks of their own.
+    by_type: Dict[tuple, list] = defaultdict(list)
     for _owner, key in new_rows:
-        by_type[key[0]].append(key)
-    small, large = [], []
-    for svtype, keys in sorted(by_type.items()):
+        by_type[(key[0], _exact_leftover_chain(key))].append(key)
+    units = []
+    for (svtype, _chain), keys in sorted(by_type.items()):
         order = sorted(keys, key=lambda key: (
             -_representative_size(svtype, _exact_leftover_size(key)), key[1], key[2], key[3]))
         for ranks in _exact_leftover_neighbourhoods(order, distance):
             if len(ranks) < 2:
                 continue
-            unit = (svtype, [(rank, order[rank]) for rank in ranks])
-            (large if pool is None or len(ranks) >= _EXACT_LEFTOVER_PARENT_ROWS
-             else small).append(unit)
+            units.append((svtype, [(rank, order[rank]) for rank in ranks]))
+
+    # Every move's window lies between its unit's rows.
+    extents = [(min(key[1] for _rank, key in unit), max(key[2] for _rank, key in unit))
+               for _svtype, unit in units]
+
+    # Neighbourhoods are merged apart, but one sample's calls in two of them
+    # (of two types, or under one long deletion) can move into the same
+    # stretch: those whose rows span overlapping stretches are merged in one
+    # place, one after another in this order, so that each sees the claims
+    # the others changed.
+    clusters = [[index] for index in range(len(units))]
+    if claims is not None:
+        clusters, reach = [], None
+        for index in sorted(range(len(units)), key=lambda index: extents[index]):
+            low, high = extents[index]
+            if reach is not None and low < reach:
+                clusters[-1].append(index)
+                reach = max(reach, high)
+            else:
+                clusters.append([index])
+                reach = high
+        clusters = sorted(sorted(cluster) for cluster in clusters)
+    small, large, small_clusters = [], [], []
+    largest_cluster = 0
+    for cluster in clusters:
+        members = [units[index] for index in cluster]
+        size = sum(len(unit) for _svtype, unit in members)
+        largest_cluster = max(largest_cluster, size)
+        if pool is None or size >= _EXACT_LEFTOVER_PARENT_ROWS:
+            large.extend(members)
+        else:
+            small.extend(members)
+            small_clusters.append(cluster)     # never split over two tasks
     started = time.monotonic()
     new_svs: List[tuple] = []            # (svtype, rank, key, observation)
     emptied: List[tuple] = []
-    collected = {"reasons": defaultdict(int), "error": None}
+    collected = {"reasons": defaultdict(int), "error": None, "logs": []}
 
     def tasks():
-        batch, size = [], 0
-        for svtype, unit in small:
-            batch.append((svtype, [(rank, key, rows[key], row_samples[key])
-                                   for rank, key in unit]))
-            size += len(unit)
+        batch, size, wanted = [], 0, defaultdict(list)
+        for cluster in small_clusters:
+            for index in cluster:
+                svtype, unit = units[index]
+                batch.append((svtype, [(rank, key, rows[key], row_samples[key])
+                                       for rank, key in unit]))
+                size += len(unit)
+                if claims is not None:
+                    for sample in set().union(*(row_samples[key] for _rank, key in unit)):
+                        wanted[sample].append(extents[index])
             if size >= _EXACT_LEFTOVER_TASK_ROWS:
-                yield exact, batch
-                batch, size = [], 0
+                yield exact, batch, None if claims is None else claims.subset(wanted)
+                batch, size, wanted = [], 0, defaultdict(list)
         if batch:
-            yield exact, batch
+            yield exact, batch, None if claims is None else claims.subset(wanted)
 
     def collect(results):
         # Only the small neighbourhoods' rows change here; the parent merges
         # the large ones meanwhile.
         try:
-            for output in results:
+            for output, log in results:
+                collected["logs"].append(log)
                 for svtype, unit, unit_svs, counts in output:
                     for _rank, key, entries, samples in unit:
                         row = rows[key]
@@ -10468,7 +10773,7 @@ def _exact_merge_leftover_rows(new_rows, rows, row_samples, plan, exact, reasons
     parent_svs = []
     for svtype, unit in large:
         parent_svs.extend((svtype, *item) for item in _exact_merge_leftover_unit(
-            svtype, unit, rows, row_samples, exact, reasons, cache, core))
+            svtype, unit, rows, row_samples, exact, reasons, cache, core, claims))
         emptied.extend(key for _rank, key in unit if not rows[key])
     if collector is not None:
         collector.join()
@@ -10476,6 +10781,9 @@ def _exact_merge_leftover_rows(new_rows, rows, row_samples, plan, exact, reasons
             raise collected["error"]
         for name, count in collected["reasons"].items():
             reasons[name] += count
+        if claims is not None:
+            for log in collected["logs"]:
+                claims.replay(log)
     # A row whose samples all moved is dropped.
     by_owner: Dict[int, set] = defaultdict(set)
     for key in emptied:
@@ -10486,11 +10794,13 @@ def _exact_merge_leftover_rows(new_rows, rows, row_samples, plan, exact, reasons
     for key in emptied:
         del rows[key], row_samples[key]
     new_svs.extend(parent_svs)
-    new_svs.sort(key=lambda item: (item[0], item[1]))
+    new_svs.sort(key=lambda item: (item[0], _exact_leftover_chain(item[2]), item[1]))
     print(f"[merge:exact] leftover merge round: {len(new_rows)} new row(s), "
           f"{sum(len(unit) for _svtype, unit in small)} in {len(small)} neighbourhood(s) "
           f"in workers, {sum(len(unit) for _svtype, unit in large)} in {len(large)} in the "
-          f"parent (largest {max((len(unit) for _svtype, unit in small + large), default=0)}), "
+          f"parent (largest {max((len(unit) for _svtype, unit in small + large), default=0)}; "
+          f"merged one after another where they overlap: {len(clusters)} group(s), "
+          f"largest {largest_cluster} row(s)), "
           f"{len(new_svs)} new SV(s) in {time.monotonic() - started:.1f}s", file=sys.stderr)
     return [(owners[key], observation) for _svtype, _rank, key, observation in new_svs]
 
@@ -10498,9 +10808,11 @@ def _exact_merge_leftover_rows(new_rows, rows, row_samples, plan, exact, reasons
 def _exact_leftover_task(args):
     """Worker side of _exact_merge_leftover_rows: whole neighbourhoods of
     pickled rows. A row comes back as indexes of its own (kept) members
-    plus the members that moved onto it."""
+    plus the members that moved onto it; with them, the moves the claims
+    (the spans near these neighbourhoods) saw."""
     import graphreftovcf as core
-    exact, units = args
+    exact, units, spans = args
+    claims = None if spans is None else _ExactClaims(spans)
     cache = _BoundedCache(_EXACT_ALIGNER_CACHE, _EXACT_ALIGNER_CACHE_BASES)
     output = []
     for svtype, members in units:
@@ -10512,20 +10824,26 @@ def _exact_leftover_task(args):
         reasons: Dict[str, int] = defaultdict(int)
         unit_svs = _exact_merge_leftover_unit(
             svtype, [(rank, key) for rank, key, _row, _samples in members],
-            rows, row_samples, exact, reasons, cache, core)
+            rows, row_samples, exact, reasons, cache, core, claims)
         output.append((
             svtype,
             [(rank, key, [indexes[key].get(id(entry), entry) for entry in rows[key]],
               row_samples[key]) for rank, key, _row, _samples in members],
             unit_svs, dict(reasons)))
-    return output
+    return output, [] if claims is None else claims.log
 
 
-def _exact_merge_leftover_unit(svtype, unit, rows, row_samples, exact, reasons, cache, core):
+def _exact_merge_leftover_unit(svtype, unit, rows, row_samples, exact, reasons, cache, core,
+                               claims=None):
     """One neighbourhood of _exact_merge_leftover_rows, [(rank, key)] in
     merge order: moves samples between the rows in place (a row left empty
     stays for the caller to drop) and returns the new SVs, [(rank, key,
-    observation)], in the order they are made."""
+    observation)], in the order they are made. claims (_ExactClaims): a
+    sample moves only when it has no other call in the window between both
+    rows. The realignment only compares its assembly bases with the
+    reference, which a call of the sample that was already moved, or one in
+    a tandem repeat, can leave unchanged: the sample would then be on two
+    rows that overlap."""
     context = _FAST_CONTEXT
     size_cut = float(context["size_similarity"])
     sequence_cut = float(context["sequence_similarity"])
@@ -10541,7 +10859,6 @@ def _exact_merge_leftover_unit(svtype, unit, rows, row_samples, exact, reasons, 
         nearby = sorted(reps[bisect.bisect_left(rep_starts, low):
                              bisect.bisect_right(rep_starts, high)],
                         key=lambda item: item[1])
-        matched = False
         for _start, _rank, rep_key in nearby:
             if not member_row:
                 break
@@ -10559,13 +10876,13 @@ def _exact_merge_leftover_unit(svtype, unit, rows, row_samples, exact, reasons, 
             if all(member.sample_index in row_samples[rep_key] for member in member_row):
                 continue
             if svtype != "DEL":
+                # An insertion row is compared with one representative only,
+                # the largest that passes the tests above: this stage only
+                # tidies the graph, and a site with hundreds of large new
+                # rows would otherwise align every pair of them.
                 if _fast_pair_alignment(key[3] or "", rep_key[3] or "", cache, core,
                                         partial=True)[0] < sequence_cut:
-                    continue
-                # The first (largest) representative the insertion maps to
-                # takes it: smaller ones are not tested, and samples that
-                # cannot move stay on a row later rows are not tested against.
-                matched = True
+                    break
             representative = rows[rep_key][0]
             # The row's samples realign independently (in threads when
             # short, _exact_realign_all); their minimap2 indexes (~1 MB
@@ -10582,6 +10899,12 @@ def _exact_merge_leftover_unit(svtype, unit, rows, row_samples, exact, reasons, 
                         flank_gaps=True, others=())
             todo = [member for member in member_row
                     if member.sample_index not in row_samples[rep_key]]
+            if claims is not None:
+                w0, w1 = min(key[1], rep_key[1]), max(key[2], rep_key[2])
+                free = [member for member in todo
+                        if not claims.touches(member.sample_index, w0, w1, (key[1], key[2]))]
+                reasons["leftover_merge_other_call"] += len(todo) - len(free)
+                todo = free
             for member, (moved, result) in zip(
                     todo, _exact_realign_all(todo, representative, realign)):
                 if member.sample_index in row_samples[rep_key]:
@@ -10604,16 +10927,21 @@ def _exact_merge_leftover_unit(svtype, unit, rows, row_samples, exact, reasons, 
                 row_samples[rep_key].add(member.sample_index)
                 member_row.remove(member)
                 row_samples[key].discard(member.sample_index)
+                if claims is not None:
+                    claims.move(member.sample_index, (key[1], key[2]), (rep_key[1], rep_key[2]),
+                                [(edit[1], edit[2] if edit[0] == "DEL" else edit[1])
+                                 for edit in edits])
                 new_svs.extend(
                     (rank, key, _exact_with(_exact_flank_observation(member, edit, exact),
                                             liftover_category="."))
                     for edit in edits)
                 reasons["leftover_sv_moved"] += 1
-            if matched:
+            # Successfully moved samples have left member_row. A deletion's
+            # samples that failed placement or reconstruction still try the
+            # next representative; an insertion's stay on their row.
+            if svtype != "DEL":
                 break
-        if member_row and matched:
-            reasons["leftover_row_kept_mapped"] += 1
-        elif member_row:
+        if member_row:
             # Samples left: the next representative.
             slot = bisect.bisect_right(rep_starts, key[1])
             rep_starts.insert(slot, key[1])
@@ -12451,7 +12779,9 @@ def merge_sample_vcfs_fast(
                 f"{kind_totals.get('DC', 0)} DEL certain, "
                 f"{kind_totals.get('IU', 0)} INS + "
                 f"{kind_totals.get('DU', 0)} DEL uncertain, "
-                f"across {len(chrom_sections)} locus/loci",
+                + (f"{kind_totals['IK']} chain-placed INS certain (grouped apart), "
+                   if kind_totals.get('IK') else "")
+                + f"across {len(chrom_sections)} locus/loci",
                 file=sys.stderr,
             )
             metadata_header_lines = [
@@ -13047,20 +13377,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--merge-recurrent", action="store_true",
         help="chrom stage of an --exact scan: at the end of the top level, an "
              "insertion row whose representative is at least "
-             "--partial-merge-min-size merges into a longer nearby row (movement "
-             "rule of its representative) whose representative passes the "
-             "partial-merge score, every member force shifted onto it; longest "
-             "first (off with --no-shift)",
+             "--partial-merge-min-size is tested against the largest remaining "
+             "nearby template using the partial-merge score and its own movement "
+             "rule; successfully moved shorter rows are removed, then the next "
+             "largest unmerged row becomes the template (off with --no-shift)",
     )
     parser.add_argument("--kmermatch", default=DEFAULT_KMERMATCH,
                         help="KmerMatch executable for longest-first INS partitioning [beside this script]")
     parser.add_argument(
-        "--sequence-similarity", type=float, default=0.5,
+        "--sequence-similarity", type=float, default=0.7,
         metavar="FRACTION",
         help=(
             "insertion alignment and <=50-bp direct-comparison similarity "
-            "cutoff [0.5]; KmerMatch candidate selection uses a fixed "
-            "cosine cutoff of 0.5"
+            "cutoff [%(default)s]; KmerMatch candidate selection uses a fixed "
+            "cosine cutoff of 0.7"
         ),
     )
     parser.add_argument(
@@ -13085,7 +13415,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--winnowmap", nargs="?", const="winnowmap", default=None,
         metavar="BIN",
         help=(
-            "compatibility option; top-level refinement uses two initial alignment "
+            "compatibility option; top-level refinement uses three ordered alignment "
             "paths followed by later-group bridge checks"
         ),
     )
@@ -13134,13 +13464,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     refinement_mode.add_argument(
         "--fast", dest="fast", action="store_true", default=True,
         help=(
-            "compatibility option; INS refinement uses alignment-first sparse fallback"
+            "compatibility option; INS refinement uses largest-first representative/size/coordinate probes"
         ),
     )
     refinement_mode.add_argument(
         "--accurate", dest="fast", action="store_false",
         help=(
-            "compatibility option; INS refinement uses alignment-first sparse fallback"
+            "compatibility option; INS refinement uses largest-first representative/size/coordinate probes"
         ),
     )
     return parser

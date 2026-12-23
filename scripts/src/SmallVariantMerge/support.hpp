@@ -292,29 +292,83 @@ inline void putstr(std::ostream &f, View s) {
     put32(f, index32(s.size()));
     f.write(s.data(), s.size());
 }
+// Lines of a plain or gzipped (also multi-member, bgzip) file. Members are
+// inflated here because gzread in zlib 1.3.2 reports a truncated file as a
+// normal end of file, which would silently drop its last records.
 struct Lines {
-    gzFile f = nullptr;
+    FILE *f = nullptr;
+    z_stream z{};
+    std::vector<unsigned char> input = std::vector<unsigned char>(1 << 20);
+    bool gzipped = false, member = false, finished = false;
     std::array<char, 1 << 16> buffer{};
     size_t pos = 0, end = 0;
     explicit Lines(const Str &path) {
-        f = gzopen(path.c_str(), "rb");
+        f = fopen(path.c_str(), "rb");
         require(f, "cannot read " + path);
-        gzbuffer(f, 1 << 20);
+        fill();
+        gzipped = z.avail_in >= 2 && input[0] == 0x1f && input[1] == 0x8b;
+        if (gzipped && inflateInit2(&z, 15 + 16) != Z_OK) {
+            fclose(f);
+            require(false, "cannot start zlib for " + path);
+        }
     }
+    Lines(const Lines &) = delete;
+    Lines &operator=(const Lines &) = delete;
     ~Lines() {
+        if (gzipped)
+            inflateEnd(&z);
         if (f)
-            gzclose(f);
+            fclose(f);
+    }
+    bool fill() {
+        z.next_in = input.data();
+        z.avail_in = static_cast<uInt>(fread(input.data(), 1, input.size(), f));
+        require(!ferror(f), "input read failed");
+        return z.avail_in > 0;
+    }
+    size_t read(char *out, size_t size) {
+        if (finished)
+            return 0;
+        if (!gzipped) {
+            if (!z.avail_in && !fill())
+                return 0;
+            size_t n = std::min<size_t>(size, z.avail_in);
+            memcpy(out, z.next_in, n);
+            z.next_in += n;
+            z.avail_in -= static_cast<uInt>(n);
+            return n;
+        }
+        z.next_out = reinterpret_cast<unsigned char *>(out);
+        z.avail_out = static_cast<uInt>(size);
+        while (z.avail_out == size) {
+            if (!z.avail_in && !fill()) {
+                require(!member, "truncated compressed input");
+                finished = true;
+                return 0;
+            }
+            if (!member) {
+                // Like gzread, ignore padding after the last member.
+                if (*z.next_in != 0x1f) {
+                    finished = true;
+                    return 0;
+                }
+                inflateReset(&z);
+                member = true;
+            }
+            int status = inflate(&z, Z_NO_FLUSH);
+            if (status == Z_STREAM_END)
+                member = false;
+            else
+                require(status == Z_OK || status == Z_BUF_ERROR, "compressed input read failed");
+        }
+        return size - z.avail_out;
     }
     bool next(Str &line) {
         line.clear();
         for (;;) {
             if (pos == end) {
-                int n = gzread(f, buffer.data(), buffer.size());
-                require(n >= 0, "compressed input read failed");
+                size_t n = read(buffer.data(), buffer.size());
                 if (!n) {
-                    int error = Z_OK;
-                    gzerror(f, &error);
-                    require(error == Z_OK || error == Z_STREAM_END, "truncated compressed input");
                     if (!line.empty() && line.back() == '\r')
                         line.pop_back();
                     return !line.empty();

@@ -103,11 +103,11 @@ holds:
 
 - `samples/NAME/NAME.vcf`: each haplotype's calls;
 - `cohort.sv.vcf`, `cohort.indel.vcf`, `cohort.snp.vcf`: the merged calls;
-- `cohort.gfa`: the graph, with `cohort.gfa.variants.tsv` mapping each merged
-  record to its path in the graph;
-- `gaf/batch_NNN/NAME.gaf`: each haplotype's walk through the graph, and
-  `gaf/added_links.gfa`: links the walks add (the final graph is `cohort.gfa`
-  plus these links).
+- `cohort.unusesingleton.vcf`: large singleton insertions kept out of the
+  cohort files and the graph;
+- `cohort.gfa`: the graph, including the links the walks add;
+- `gaf/NAME.gaf`: each haplotype's walk through the graph, summarized in
+  `gaf/gaf_stats.tsv`.
 
 ## 5. Benchmark
 
@@ -133,14 +133,13 @@ grep -H -w lossless $C/vcf/*.log
 
 # Merged VCFs, and losses the merge introduced
 python $T/check_merge_lossless.py -v $O/cohort.sv.vcf $O/cohort.indel.vcf $O/cohort.snp.vcf \
+  $O/cohort.unusesingleton.vcf \
   -s "${VCFS[@]}" "${REFS[@]}" -q $O/inputs/query_paths.normalized.txt -o $C/merge -t 32
 python $T/compare_lossless_reports.py -m $C/merge -c $C/vcf
 
 # GFA and GAFs
-cat $O/cohort.gfa $O/gaf/added_links.gfa > $C/cohort.linked.gfa
-python $T/check_gaf_lossless.py -g $C/cohort.linked.gfa -a $O/gaf/batch_*/*.gaf \
-  -q $O/lingraph/mc-query_paths.list -s "${VCFS[@]}" -o $C/gaf -t 32
-rm $C/cohort.linked.gfa
+python $T/check_gaf_lossless.py -g $O/cohort.gfa -a $O/gaf/*.gaf \
+  -q $O/inputs/query_paths.normalized.txt -s "${VCFS[@]}" -o $C/gaf -t 32
 ```
 
 Results:

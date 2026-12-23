@@ -27,6 +27,8 @@ __pycache__/
 /scripts/build_local_graphs_parallel_hotspots
 /scripts/GrvcfGraph
 /scripts/SmallVariantMerge
+/scripts/BlockMatchDP
+/scripts/src/BlockMatchDP/BlockMatchDP
 /scripts/src/GrvcfGraph/GrvcfGraph
 /scripts/largeSingletonFilter
 /scripts/src/largeSingletonFilter/largeSingletonFilter

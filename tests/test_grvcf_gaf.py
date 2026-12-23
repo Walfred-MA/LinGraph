@@ -113,7 +113,7 @@ def test_gaf_rejects_query_coordinate_overflow(tmp_path, tool):  # noqa: F811
     assert 'QUERYCOORD beyond 2^32' in result.stderr
 
 
-@pytest.mark.parametrize('cohort', ['deletions', 'insertions', 3, 17, 28])
+@pytest.mark.parametrize('cohort', ['deletions', 'insertions', 'substitutions', 3, 17, 28])
 def test_gaf_is_lossless_and_matches_the_python_walker(tmp_path, tool, cohort):  # noqa: F811
     inputs = tmp_path / 'inputs'
     inputs.mkdir()
@@ -121,6 +121,8 @@ def test_gaf_is_lossless_and_matches_the_python_walker(tmp_path, tool, cohort): 
         merge_tools.deletion_cohort(inputs)
     elif cohort == 'insertions':
         merge_tools.insertion_cohort(inputs)
+    elif cohort == 'substitutions':
+        merge_tools.substitution_cohort(inputs)
     else:
         random_cohort(inputs, cohort)
     queries = inputs / 'queries.txt'
@@ -144,3 +146,97 @@ def test_gaf_is_lossless_and_matches_the_python_walker(tmp_path, tool, cohort): 
     run(python, REPO / 'scripts/gfa_sample_gaf.py', '-g', tmp_path / 'py.gfa', '-v', *merged, '-s', *samples,
         '-q', queries, '-o', tmp_path / 'py', '--add-links', tmp_path / 'py' / 'added.gfa')
     assert stats(tmp_path / 'cpp' / 'gaf_stats.tsv') == stats(tmp_path / 'py' / 'gaf_stats.tsv')
+
+
+@pytest.mark.parametrize('cohort', [5, 9, 18, 23, 34])
+def test_rows_left_out_of_the_graph_cut_the_carriers_walks(tmp_path, tool, cohort):  # noqa: F811
+    """With a small --large-singleton-size the merge leaves single-carrier
+    insertions and deletions without a PA name out of the cohort files
+    (cohort.unusesingleton.vcf). Given that file (--excluded-vcf), a carrier's
+    walk ends before a left-out insertion's bases and starts again after
+    them, and at a left-out deletion it ends and starts again past the bases
+    the carrier lacks: no run is lost, every record is exact, and the only
+    mapped bases without a record are the left-out insertions'."""
+    inputs = tmp_path / 'inputs'
+    inputs.mkdir()
+    random_cohort(inputs, cohort)
+    queries = inputs / 'queries.txt'
+    queries.write_text(''.join(f'{path.stem}\t{path}\n' for path in sorted(inputs.glob('s*.fa'))))
+    samples = sorted(inputs.glob('s*.vcf'))
+    python = sys.executable
+    run(python, REPO / 'tools/merge_grvcfs.py', '-i', *samples, '-O', tmp_path / 'merged',
+        '--exact', queries, '--reference-fasta', inputs / 'c.fa', '--large-singleton-size', 20)
+    merged = [tmp_path / 'merged' / f'cohort.{kind}.vcf' for kind in ('sv', 'indel', 'snp')]
+    left_out = tmp_path / 'merged' / 'cohort.unusesingleton.vcf'
+    kinds = {kind for kind in ('INS', 'DEL') for line in left_out.read_text().splitlines()
+             if not line.startswith('#') and f'SVTYPE={kind};' in line}
+    assert 'DEL' in kinds
+    run(tool, '-v', *merged, '-r', inputs / 'c.fa', '-o', tmp_path / 'cpp.gfa', '--gaf', tmp_path / 'cpp',
+        '-s', *samples, '-t', 3, '--excluded-vcf', left_out)
+    # (the checker's exit status says "not every mapped base has a record":
+    # expected here, the left-out insertions' bases have none)
+    subprocess.run([python, str(REPO / 'tools/check_gaf_lossless.py'), '-g', str(tmp_path / 'cpp.gfa'),
+                    '-a', *map(str, sorted((tmp_path / 'cpp').glob('*.gaf'))), '-q', str(queries),
+                    '-s', *map(str, samples), '-o', str(tmp_path / 'check')], capture_output=True, text=True)
+    with open(tmp_path / 'cpp' / 'gaf_stats.tsv') as handle:
+        walked = {row['sample']: row for row in csv.DictReader(handle, delimiter='\t')}
+    with open(tmp_path / 'check' / 'summary.tsv') as handle:
+        checked = list(csv.DictReader(handle, delimiter='\t'))
+    assert len(checked) == len(samples)
+    deletions = 0
+    for row in checked:
+        counts = walked[row['sample']]
+        assert row['records'] == row['records_exact'] and int(row['records']) > 0, row
+        assert int(row['mapped_bases_not_exact']) == int(counts.get('excluded_bases') or 0), row
+        assert not int(counts.get('break_length_mismatch') or 0) and not int(counts.get('run_dropped') or 0), counts
+        deletions += int(counts.get('excluded_deletions') or 0)
+    assert deletions > 0
+
+
+def test_a_left_out_deletion_inside_a_kept_insertion_cuts_the_walk(tmp_path, tool):  # noqa: F811
+    """Five samples carry one 2,000 bp insertion; three of them lack a large
+    piece of it (in the middle, at its start on the reverse strand, at its
+    end). Each lack is a single-carrier deletion on the insertion's row and
+    is left out of the cohort files; the insertion stays. The three walks end
+    at the missing piece and start again after it: two exact records each,
+    every mapped base in a record."""
+    inputs = tmp_path / 'inputs'
+    inputs.mkdir()
+    rng = random.Random(44)
+    seq = lambda n: ''.join(rng.choice('ACGT') for _ in range(n))  # noqa: E731
+    ref, ins = seq(6000), seq(2000)
+    q0, pos = len(merge_tools.HEAD), 3000
+    for sample, body, reverse in (('s1', ins, False), ('s2', ins, False),
+                                  ('s3', ins[:700] + ins[1200:], False),
+                                  ('s4', ins[450:], True), ('s5', ins[:1500], False)):
+        hap = ref[:pos] + body + ref[pos:]
+        n = len(hap)
+        coord = (f'{q0 + n - pos - len(body)}-{q0 + n - pos}-' if reverse
+                 else f'{q0 + pos}-{q0 + pos + len(body)}+')
+        rows = [f'c\t{pos}\tINS_c_{pos}_{sample}\t{ref[pos - 1]}\t<INS>\t.\tPASS\t'
+                f'SVTYPE=INS;END={pos};SVLEN={len(body)};MAXSIZE={len(body)};SEQ={body};'
+                f'EXTENDGRAPHCIGAR=>{len(body)}I\t{merge_tools.SV}\t'
+                f'1:INS:{len(body)}:>{len(body)}I:q{sample}:{coord}:0:.:.:.\n']
+        merge_tools.write_sample(inputs, sample, ref, hap, rows, reverse)
+    merge_tools.fasta(inputs / 'c.fa', 'c', ref)
+    queries = inputs / 'queries.txt'
+    queries.write_text(''.join(f'{path.stem}\t{path}\n' for path in sorted(inputs.glob('s*.fa'))))
+    samples = sorted(inputs.glob('s*.vcf'))
+    python = sys.executable
+    run(python, REPO / 'tools/merge_grvcfs.py', '-i', *samples, '-O', tmp_path / 'merged',
+        '--exact', queries, '--reference-fasta', inputs / 'c.fa', '--large-singleton-size', 300)
+    merged = [tmp_path / 'merged' / f'cohort.{kind}.vcf' for kind in ('sv', 'indel', 'snp')]
+    left_out = tmp_path / 'merged' / 'cohort.unusesingleton.vcf'
+    rows = [line.split('\t') for line in left_out.read_text().splitlines() if not line.startswith('#')]
+    assert len(rows) == 3 and all('SVTYPE=DEL;' in row[7] and row[0].startswith('I_c_') for row in rows)
+    run(tool, '-v', *merged, '-r', inputs / 'c.fa', '-o', tmp_path / 'cpp.gfa', '--gaf', tmp_path / 'cpp',
+        '-s', *samples, '-t', 2, '--excluded-vcf', left_out)
+    report = run(python, REPO / 'tools/check_gaf_lossless.py', '-g', tmp_path / 'cpp.gfa',
+                 '-a', *sorted((tmp_path / 'cpp').glob('*.gaf')), '-q', queries, '-s', *samples,
+                 '-o', tmp_path / 'check').stdout
+    lossless = [line.split('\t')[-1] for line in report.splitlines()[1:] if '\t' in line]
+    assert lossless == ['yes'] * 5, report
+    with open(tmp_path / 'cpp' / 'gaf_stats.tsv') as handle:
+        walked = {row['sample']: row for row in csv.DictReader(handle, delimiter='\t')}
+    assert [walked[name]['gaf_records'] for name in ('s1', 's2', 's3', 's4', 's5')] == ['1', '1', '2', '2', '2']
+    assert [walked[name]['excluded_deletion_bases'] for name in ('s3', 's4', 's5')] == ['500', '450', '500']

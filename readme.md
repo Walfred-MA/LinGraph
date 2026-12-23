@@ -347,7 +347,7 @@ without validation, so supply one that matches the reference.
 | `samples/NAME/NAME.coverage.summary.tsv` | Individual-call coverage summary |
 | `samples/NAME/NAME.coverage.missing_reference.bed`, `NAME.coverage.missing_query.bed` | Uncovered intervals from individual calling |
 | `cohort.sv.vcf`, `cohort.indel.vcf`, `cohort.snp.vcf` | Merged calls, according to the selected merge mode |
-| `cohort.sv.10Ksingleton.vcf` | Large singleton insertions separated from the main SV file by default |
+| `cohort.unusesingleton.vcf` | Large singleton insertions (and the rows nested in them) separated from the cohort files by default |
 | `cohort.samples.headers.gz` | Per-sample coverage and mapping headers retained during merging |
 | `cohort.gfa` | Exported pangenome graph in rGFA format |
 | `gaf/SAMPLE.gaf`, `gaf/gaf_stats.tsv` | Per-haplotype walks and their summary |
@@ -363,9 +363,12 @@ conversion, and graph export.
 ### Large singleton insertions
 
 By default, merging writes insertions **at least 10,000 bp long with `NSUP=1`**
-to `cohort.sv.10Ksingleton.vcf`, instead of `cohort.sv.vcf`. One supporting
-haplotype defines a singleton here. The main SV file and singleton file
-together retain the full published SV merge.
+whose carrier has no PA name (`ALLELENAME` is `.`) or that are chain-placed
+(`PACLASS=consecutivedup`), with every row nested in them, to
+`cohort.unusesingleton.vcf` instead of the cohort files. One supporting
+haplotype defines a singleton here. The cohort files and the singleton file
+together retain the full published merge. (Merges before 2026-11-15 named the
+file `cohort.10Ksingleton.vcf`; a folder holding only that file is still read.)
 
 The graph uses the main cohort VCFs and excludes these singleton insertions.
 LinGraph passes the singleton file to the exporter so each affected GAF walk

@@ -67,20 +67,9 @@ reuse completed partitions.
 In graph mode, `--make-graph` controls export of `cohort.gfa`. Without it, normal calling and
 merging produce VCFs. The local graphs needed for calling remain under `-G`.
 `--gfa-only` explicitly exports existing merged VCFs and implies `--make-graph`.
-After `cohort.gfa`, `gfa_gaf_index.py` writes `gaf/index/` once (only the segment
-lengths, P walks and names, links and resolved variant index the walks read) and
-`gaf/shards/` once: the merged VCFs are cut into chunks near chromosome changes (at
-most 32 GiB each, nested rows as one block), each chunk streamed into per-sample
-shards by its own job (a second job array with `--slurm`, 1 CPU and 16G each), and
-contigs numbered over the chunks so the shards equal one pass (about 29 bytes per
-carried variant per sample; kept for resuming), then
-`gfa_sample_gaf.py --index` memory-maps it and writes one GAF per sample VCF in batches
-of 16 (`gaf/batch_NNN/`). With `--slurm`, the batches not yet complete are one
-job array (task ID = batch number, at most `--slurm-jobs` running, `-t` CPUs and
-64G per task); each task writes `batch_NNN/DONE` on
-success, finished batches are recorded even when others fail, and repeating the
-command resubmits only the failed ones. Links the sample walks need but the GFA lacks
-are combined in `gaf/added_links.gfa`; the final graph is `cohort.gfa` plus it.
+`GrvcfGraph` writes `cohort.gfa` and one `gaf/SAMPLE.gaf` per haplotype in a
+single run; the GFA includes the links the sample walks add. `gaf/gaf_stats.tsv`
+summarizes the walks and `gaf/SAMPLE.gaf.breaks.tsv` gives the reasons for breaks.
 GFA tuning options require export to be enabled.
 
 Alignment intermediates (`*.align.txt` and `*_align.txt`) now omit `I`/`X`
@@ -414,8 +403,8 @@ OUTPUT/
   cohort.indel.vcf                           # --exact (default), --all, or --svindel
   cohort.sv.vcf                              # --exact (default), --all, --svonly, or --svindel
   cohort.gfa                                  # --make-graph
-  gaf/batch_NNN/SAMPLE.gaf                    # --make-graph, 16 sample VCFs per batch
-  gaf/added_links.gfa                         # --make-graph; final graph = cohort.gfa + these links
+  gaf/SAMPLE.gaf                              # --make-graph, one per haplotype
+  gaf/gaf_stats.tsv                           # --make-graph
   lingraph/run.json
   lingraph/logs/
   lingraph/checkpoints/

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Alignment-first insertion refinement with sparse fallback and group bridging.
+"""Largest-first insertion refinement with ordered probes and group bridging.
 
-Each size-compatible query first aligns to the longest template. On failure,
-KmerMatch selects between the accepted member with the closest size and the
-accepted member with the closest coordinate, then one second alignment decides
-the merge. Accepted members then probe every later group through its closest
-KmerMatch member, merging whole groups on alignment success. Pairs of at most
-50 bases use direct comparison for selection.
+Each eligible query tries the longest template, then the accepted member with
+closest size, then closest coordinate, stopping at the first passing alignment.
+Repeated candidates are skipped. Initial probes share a per-query budget equal
+to the number of input VCFs. Accepted members then probe every later group via
+its closest KmerMatch member; passing alignments merge whole groups. Bridge
+pairs of at most 50 bases use direct comparison for selection.
 """
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ import uuid
 
 DEFAULT_KMERMATCH = str(Path(__file__).resolve().with_name("KmerMatch"))
 SHORT_SEQUENCE_LIMIT = 50
-KMER_SIMILARITY = 0.5
+KMER_SIMILARITY = 0.7
 BATCH_BASES = 64 * 1024 * 1024
 # KmerMatch batches are not split below this size: a process spawn costs more
 # than scoring a few thousand pairs, and the batch layout never changes scores.
@@ -579,7 +579,7 @@ class OnlineGroupMatcher:
         return _closest_group_members(
             query, groups, self.members, self.locators, self.store, self.root,
             self.executable, float(self.context.get("size_similarity", 0.5)),
-            float(self.context.get("sequence_similarity", 0.5)), mapped or _serial_map, workers,
+            float(self.context.get("sequence_similarity", 0.7)), mapped or _serial_map, workers,
         )
 
     def close(self):
@@ -733,12 +733,20 @@ def _bridge_later_groups(partitions, members, locators, store, root, executable,
 
 
 def refine_loaded(members, sequences, row_ids, context, pooled_map=None, workers=1):
-    """Alignment-first refinement, sparse fallback, then later-group bridging."""
+    """Largest-template, closest-size, closest-position probes, then bridging."""
     import graphvcfmerge as merger
     mapped = pooled_map or _serial_map
+    # Shared per-sequence budget for template and ordered fallback alignments
+    # across this initial grouping pass: total input VCFs in the cohort.
+    # Nested workers carry only the count, avoiding a copy of the full input
+    # path list for every small recursive cluster.
+    alignment_limit = (len(context["input_paths"]) if "input_paths" in context
+                       else int(context["input_vcf_count"]))
+    if alignment_limit < 1:
+        raise ValueError("initial grouping requires a positive input VCF count")
     executable = resolve_kmermatch(context.get("kmermatch", DEFAULT_KMERMATCH))
     size_threshold = float(context.get("size_similarity", 0.5))
-    sequence_threshold = float(context.get("sequence_similarity", 0.5))
+    sequence_threshold = float(context.get("sequence_similarity", 0.7))
     with tempfile.TemporaryDirectory(prefix="merge-kmer-") as directory:
         root = Path(directory)
         store = str(root / "sequences.bin")
@@ -758,9 +766,8 @@ def refine_loaded(members, sequences, row_ids, context, pooled_map=None, workers
             locators[i][1], -members[i][0], row_ids.get(members[i][4], ""), -members[i][4],
         ), reverse=True)
         # Identical sequences align identically: only the first in selection
-        # order is aligned, its twins join its group afterwards. Without this
-        # the per-member alignment budget (2) could leave a twin of a later
-        # template unaligned, splitting one allele across rows.
+        # order is aligned, its twins join its group afterwards, avoiding
+        # repeated alignment work for identical alleles.
         leader_by_digest = {}
         twins = {}
         for index in selection:
@@ -772,9 +779,9 @@ def refine_loaded(members, sequences, row_ids, context, pooled_map=None, workers
                 twins.setdefault(leader, []).append(index)
         twin_set = {index for group in twins.values() for index in group}
         selection = [index for index in selection if index not in twin_set]
+        load_rank = {index: rank for rank, index in enumerate(selection)}
         remaining = set(selection)
         partitions = []
-        score_number = 0
         alignment_counts = {index: 0 for index in selection}
 
         def map_batches(function, tasks):
@@ -805,7 +812,7 @@ def refine_loaded(members, sequences, row_ids, context, pooled_map=None, workers
             initial = [
                 index for index in selection
                 if index in remaining and locators[index][1]
-                and alignment_counts[index] < 2
+                and alignment_counts[index] < alignment_limit
                 and merger._size_similarity(
                     representative[2], members[index][2],
                 ) >= size_threshold
@@ -826,98 +833,55 @@ def refine_loaded(members, sequences, row_ids, context, pooled_map=None, workers
             chosen.extend(initial_passed)
             remaining.difference_update(initial_passed)
 
-            # Second path: only initial failures are eligible. KmerMatch picks
-            # between the closest-size and closest-coordinate accepted member.
-            candidate_pairs = []
-            pair_order = {}
-            for query in selection:
-                if (query not in remaining or not locators[query][1]
-                        or alignment_counts[query] >= 2):
-                    continue
-                candidates = _fallback_candidates(
-                    query, chosen, members, size_threshold, pick,
-                )
-                for order, candidate in enumerate(candidates):
-                    pair_order[(query, candidate)] = order
-                    candidate_pairs.append((query, candidate))
-
-            direct_pairs = [
-                pair for pair in candidate_pairs
-                if max(locators[pair[0]][1], locators[pair[1]][1])
-                <= SHORT_SEQUENCE_LIMIT
-            ]
-            direct_pair_set = set(direct_pairs)
-            kmer_pairs = [
-                pair for pair in candidate_pairs if pair not in direct_pair_set
-            ]
-            scores = []
-            direct_tasks = (
-                (store, batch, sequence_threshold)
-                for batch in _pair_batches(direct_pairs, locators, workers)
-            )
-            for result in map_batches(_direct_pair_task, direct_tasks):
-                scores.extend(result)
-
-            kmer_batches = iter(_pair_batches(
-                kmer_pairs, locators, workers, KMER_BATCH_BASES,
-            ))
-            while True:
-                tasks, task_roots = [], []
-                for _ in range(max(1, workers) * 2):
-                    batch = next(kmer_batches, None)
-                    if batch is None:
-                        break
-                    task_root = root / f"fallback_score_{score_number}"
-                    score_number += 1
-                    task_root.mkdir()
-                    task_roots.append(task_root)
-                    tasks.append((
-                        executable, store, batch, str(task_root),
-                    ))
-                if not tasks:
-                    break
-                try:
-                    for result in mapped(_paired_score_task, tasks):
-                        scores.extend(result)
-                finally:
-                    for task_root in task_roots:
-                        shutil.rmtree(task_root)
-
-            best = {}
-            for query, candidate, score in scores:
-                cutoff = (
-                    sequence_threshold
-                    if (query, candidate) in direct_pair_set
-                    else KMER_SIMILARITY
-                )
-                if score < cutoff:
-                    continue
-                rank = (score, -pair_order[(query, candidate)], -candidate)
-                if query not in best or rank > best[query][0]:
-                    best[query] = (rank, candidate)
-
-            selected_pairs = [
-                (query, value[1]) for query, value in best.items()
-                if alignment_counts[query] < 2
-            ]
-            for query, _candidate in selected_pairs:
-                alignment_counts[query] += 1
+            # Use the same ordered probes as recursive grouping: template,
+            # closest size, then closest coordinate. The template was already
+            # tried above (or failed the size gate), so skip it here. Snapshot
+            # the directly accepted members for deterministic batched probes.
+            group = {
+                "template": pick,
+                "members": chosen,
+                "by_size": sorted((members[index][2], load_rank[index], index)
+                                  for index in chosen),
+            }
+            probes = {
+                query: (candidate for candidate in merger._fast_online_candidates(
+                    group, query, members, load_rank, size_threshold,
+                ) if candidate != pick)
+                for query in selection
+                if query in remaining and locators[query][1]
+                and alignment_counts[query] < alignment_limit
+            }
             fallback_passed = []
-            fallback_tasks = (
-                (store, batch)
-                for batch in _pair_batches(selected_pairs, locators, workers)
-            )
-            for results in map_batches(_alignment_pair_task, fallback_tasks):
-                for query, _candidate, similarity, body in results:
-                    if similarity >= sequence_threshold and body is not None:
-                        fallback_passed.append(query)
+            while probes:
+                selected_pairs = []
+                pending = {}
+                for query, candidates in probes.items():
+                    if alignment_counts[query] >= alignment_limit:
+                        continue
+                    candidate = next(candidates, None)
+                    if candidate is not None:
+                        selected_pairs.append((query, candidate))
+                        pending[query] = candidates
+                        alignment_counts[query] += 1
+                if not selected_pairs:
+                    break
+                fallback_tasks = (
+                    (store, batch)
+                    for batch in _pair_batches(selected_pairs, locators, workers)
+                )
+                for results in map_batches(_alignment_pair_task, fallback_tasks):
+                    for query, _candidate, similarity, body in results:
+                        if similarity >= sequence_threshold and body is not None:
+                            fallback_passed.append(query)
+                            pending.pop(query)
+                probes = pending
 
-            # A member skipped against the template because of the 0.7 size
-            # gate needs one template alignment for its emitted VCF CIGAR.
+            # A member skipped against the template by the size gate needs
+            # one template alignment for its emitted VCF CIGAR.
             makeup = [
                 index for index in fallback_passed
                 if index not in initial_attempted
-                and alignment_counts[index] < 2
+                and alignment_counts[index] < alignment_limit
             ]
             for index in makeup:
                 alignment_counts[index] += 1
@@ -978,7 +942,7 @@ def refine_kmer_first(members, sequences, row_ids, context,
     mapped = pooled_map or _serial_map
     executable = resolve_kmermatch(context.get("kmermatch", DEFAULT_KMERMATCH))
     size_threshold = float(context.get("size_similarity", 0.5))
-    sequence_threshold = float(context.get("sequence_similarity", 0.5))
+    sequence_threshold = float(context.get("sequence_similarity", 0.7))
     with tempfile.TemporaryDirectory(prefix="merge-kmer-timeout-") as directory:
         root = Path(directory)
         store = str(root / "sequences.bin")

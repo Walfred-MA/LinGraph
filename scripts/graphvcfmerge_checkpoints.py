@@ -14,7 +14,7 @@ from contextlib import contextmanager
 
 DEFAULT_SETTINGS = {
     "minsvsize": 50, "merge_distance": 500, "size_similarity": .5,
-    "sequence_similarity": .5, "var_in_insert": 100, "emit_small": False,
+    "sequence_similarity": .7, "var_in_insert": 100, "emit_small": False,
 }
 
 

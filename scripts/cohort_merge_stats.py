@@ -2,7 +2,7 @@
 """Summary statistics of the published cohort merge (cohort.summary.tsv).
 
 cohort_vcf_merge.py publish counts every row while it writes cohort.sv.vcf,
-cohort.sv.10Ksingleton.vcf, cohort.indel.vcf and cohort.snp.vcf (no extra
+cohort.unusesingleton.vcf, cohort.indel.vcf and cohort.snp.vcf (no extra
 pass) and writes <output>/cohort.summary.tsv:
 
   file  kind  level  rows  bases  templates  template_bases
@@ -173,7 +173,7 @@ def main(argv=None):
     output = Path(args.output)
     def rank(path):    # publish order: SV, its singleton file(s), indel, SNP
         name = path.name
-        return (0 if name == 'cohort.sv.vcf' else 1 if name.startswith('cohort.sv.') else
+        return (0 if name == 'cohort.sv.vcf' else 1 if name.startswith('cohort.sv.') or name.endswith('singleton.vcf') else
                 2 if name == 'cohort.indel.vcf' else 3 if name == 'cohort.snp.vcf' else 4), name
 
     paths = sorted(output.glob('cohort.*.vcf'), key=rank)

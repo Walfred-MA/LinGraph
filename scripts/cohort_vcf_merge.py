@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import heapq
 import json
+import os
 from pathlib import Path
 import pickle
 import re
@@ -139,31 +140,172 @@ def output_paths(output, mode):
 
 
 # Insertions of at least this size that one haplotype carries (NSUP=1) are
-# published to their own file, cohort.sv.10Ksingleton.vcf, instead of
-# cohort.sv.vcf, which the graph export and everything downstream read; the
-# two files together are the whole SV merge. 0 keeps them in cohort.sv.vcf.
-# The indel and SNP files are not affected: a one-carrier insertion has no
-# nested rows or insertion SNPs (they come from differences between carriers).
+# published to their own file, cohort.unusesingleton.vcf, with every row nested
+# in them, instead of cohort.sv/indel/snp.vcf, which the graph export and
+# everything downstream read; all four files together are the whole merge.
+# 0 keeps them in the cohort files. NSUP counts haplotypes, not alleles: one
+# haplotype carrying the insertion twice (e.g. 2 copies 1 bp apart) gets
+# nested rows for their differences, and small ones (indel and SNP rows) are
+# appended to cohort.unusesingleton.vcf after its SV rows.
+# An insertion whose carrier has a PA name (FORMAT/ALLELENAME) was called
+# inside one alignment (a block and its anchors), not from a gap-fill row
+# between alignments: it stays in the cohort files, with the rows nested in it.
+# The exception is an insertion whose position is inferred, not aligned
+# (INFO/PACLASS): chain-placed (consecutivedup: consecutive source-locus
+# pieces joined and placed by the query walk) or rescued (anchorplaced:
+# unmapped sequence inserted at the point GenomeLift gave its PA). Like an
+# insertion without a PA name it is a low-confidence call: one of at least
+# this size on one haplotype is moved whether or not it has a PA name. Smaller
+# ones stay, and so does one a second haplotype carries (NSUP >= 2).
 LARGE_SINGLETON_SIZE = 10000
+CHAIN_PLACED_CLASS = 'consecutivedup'
+LIFT_PLACED_CLASS = 'anchorplaced'
+INFERRED_PLACE_CLASSES = (CHAIN_PLACED_CLASS, LIFT_PLACED_CLASS)
+# Deletions follow the same rule since 2026-11-16: one of at least this size
+# on one haplotype whose carrier has no PA name (derived between alignments,
+# not called inside one) is moved too.
+ROUTED_TYPES = ('INS', 'DEL')
 
 
-def large_singleton_path(output, size):
-    """cohort.sv.10Ksingleton.vcf for 10000 (cohort.sv.<BP>bpsingleton.vcf
-    for a size that is not whole kb)."""
+def large_singleton_path(output, size=None):
+    """cohort.unusesingleton.vcf: the rows left out of the cohort files (the
+    size no longer names the file)."""
+    return Path(output) / 'cohort.unusesingleton.vcf'
+
+
+def previous_large_singleton_path(output, size):
+    """The name merges from 2026-11-08 to 2026-11-15 used, same layout:
+    cohort.10Ksingleton.vcf for 10000 (cohort.<BP>bpsingleton.vcf for a size
+    that is not whole kb)."""
     label = f'{size // 1000}K' if size % 1000 == 0 else f'{size}bp'
-    return Path(output) / f'cohort.sv.{label}singleton.vcf'
+    return Path(output) / f'cohort.{label}singleton.vcf'
+
+
+def published_large_singleton_path(output, size):
+    """The singleton file a merge folder holds: cohort.unusesingleton.vcf, or
+    the file under its previous name when only that one is there."""
+    path, previous = large_singleton_path(output, size), previous_large_singleton_path(output, size)
+    return previous if previous.is_file() and not path.is_file() else path
+
+
+def old_large_singleton_path(output, size):
+    """The name merges before 2026-11-08 used: cohort.sv.10Ksingleton.vcf
+    (the nested indel/SNP rows were not in it)."""
+    path = previous_large_singleton_path(output, size)
+    return path.with_name(path.name.replace('cohort.', 'cohort.sv.', 1))
+
+
+VCF_DEFINITIONS = ('##INFO=', '##FORMAT=', '##FILTER=', '##ALT=')
+
+# A sample column whose fields after GT are all missing ('0:.:.:.' or
+# '.:.:.:.', as many fields as FORMAT) is published as its GT alone ('0' or
+# '.'): VCF allows trailing FORMAT fields to be dropped. Any other column is
+# kept as it is.
+
+def shorten_sample_columns(line):
+    """LINE (one VCF row, str or bytes) with each empty sample column cut to its GT."""
+    text = not isinstance(line, bytes)
+    tab, newline, missing = ('\t', '\n', ':.') if text else (b'\t', b'\n', b':.')
+    start = before = -1
+    for _ in range(9):                  # the tabs around FORMAT
+        before, start = start, line.find(tab, start + 1)
+        if start < 0:
+            return line
+    width = line.count(':' if text else b':', before, start)
+    end = len(line) - 1 if line.endswith(newline) else len(line)
+    if not width or line.find(missing, start, end) < 0:
+        return line
+    # Doubled tabs keep neighbouring columns from sharing one, so each replace
+    # (C speed) cuts whole columns only.
+    tail = (line[start:end] + tab).replace(tab, tab * 2)
+    for gt in ('0', '.') if text else (b'0', b'.'):
+        tail = tail.replace(tab + gt + missing * width + tab, tab + gt + tab)
+    return line[:start] + tail.replace(tab * 2, tab)[:-1] + line[end:]
+
+
+def append_vcf_rows(target, parts):
+    """Append the data rows of PARTS (VCFs with the same samples) to TARGET.
+    Definition lines a part has and TARGET lacks are added to its header
+    (TARGET is then rewritten). Returns the number of rows appended."""
+    def header(path):
+        lines = []
+        with open(path) as handle:
+            for line in handle:
+                lines.append(line)
+                if line.startswith('#CHROM'):
+                    return lines
+        raise ValueError(f'{path}: no #CHROM line')
+    head = header(target)
+    known, missing = set(head), []
+    for part in parts:
+        lines = header(part)
+        if lines[-1] != head[-1]:
+            raise ValueError(f'{part}: sample columns differ from {target}')
+        for line in lines[:-1]:
+            if line.startswith(VCF_DEFINITIONS) and line not in known:
+                known.add(line)
+                missing.append(line)
+    temporary = Path(str(target) + '.tmp')
+    if missing:
+        with open(target, 'rb') as source, open(temporary, 'wb') as out:
+            for _ in range(len(head)):
+                source.readline()
+            out.write(''.join(head[:-1] + missing + head[-1:]).encode())
+            shutil.copyfileobj(source, out, 1 << 24)
+        os.replace(temporary, target)
+    appended = 0
+    with open(target, 'ab') as out:
+        for part in parts:
+            with open(part, 'rb') as source:
+                for line in source:
+                    if line.startswith(b'#') or not line.strip():
+                        continue
+                    out.write(line if line.endswith(b'\n') else line + b'\n')
+                    appended += 1
+    return appended
+
+
+def carrier_has_pa(line, start):
+    """True when the carrier of LINE (one NSUP=1 VCF row, str or bytes; START
+    = the offset of its FORMAT column) has a PA name: any FORMAT/ALLELENAME
+    value of the GT 1 column that is not '.'."""
+    text = not isinstance(line, bytes)
+    tab, colon, comma, name, carrier, newline, missing = (
+        ('\t', ':', ',', 'ALLELENAME', '\t1:', '\r\n', ('', '.')) if text else
+        (b'\t', b':', b',', b'ALLELENAME', b'\t1:', b'\r\n', (b'', b'.')))
+    end = line.find(tab, start)
+    if end < 0:
+        return False
+    keys = line[start:end].split(colon)
+    if name not in keys:
+        return False
+    first = line.find(carrier, end)
+    if first < 0:
+        return False
+    last = line.find(tab, first + 1)
+    fields = line[first + 1:last if last >= 0 else len(line)].rstrip(newline).split(colon)
+    index = keys.index(name)
+    return index < len(fields) and any(value not in missing for value in fields[index].split(comma))
 
 
 class LargeSingletons:
-    """Routes rows while a merged SV file is written: an insertion of at least
-    MIN_SIZE with NSUP=1, and any row on such an insertion (CHROM = its ID)."""
+    """Routes rows while a merged SV file is written: an insertion or deletion
+    of at least MIN_SIZE with NSUP=1 whose carrier has no PA name
+    (carrier_has_pa) or whose position is inferred (PACLASS consecutivedup or
+    anchorplaced), and any row on such a row (CHROM = its ID).
+    keep() fixes the IDs routed so far (from cohort.sv.vcf) before the indel
+    and SNP files are written, so the rows on them there are found too."""
 
     def __init__(self, min_size):
-        self.min_size, self.ids = int(min_size), set()
+        self.min_size, self.ids, self.kept = int(min_size), set(), set()
+
+    def keep(self):
+        """The IDs routed so far stay routed through later reset() calls."""
+        self.kept = set(self.ids)
 
     def reset(self):
-        """Forget the routed IDs (the rows are written again from the start)."""
-        self.ids.clear()
+        """Forget the IDs routed since keep() (the rows are written again from the start)."""
+        self.ids = set(self.kept)
 
     def __call__(self, line):
         """True when LINE (str or bytes, one VCF row) goes to the singleton file."""
@@ -185,20 +327,24 @@ class LargeSingletons:
             self.ids.add(row_id)
             return True
         info_text = piece(ends[6] + 1, ends[7])
-        if 'NSUP=1' not in info_text or 'SVTYPE=INS' not in info_text:
+        if 'NSUP=1' not in info_text or ('SVTYPE=INS' not in info_text and 'SVTYPE=DEL' not in info_text):
             return False
         info = {}
         for item in info_text.split(';'):
             key, _, value = item.partition('=')
-            if key in ('SVTYPE', 'NSUP', 'MAXSIZE', 'SVLEN'):
+            if key in ('SVTYPE', 'NSUP', 'MAXSIZE', 'SVLEN', 'PACLASS'):
                 info[key] = value
-        if info.get('SVTYPE') != 'INS' or info.get('NSUP') != '1':
+        if info.get('SVTYPE') not in ROUTED_TYPES or info.get('NSUP') != '1':
             return False
         size = info.get('MAXSIZE', '')
         if size in ('', '.'):
             size = info.get('SVLEN', '')
         size = size.lstrip('-')
         if not size.isdigit() or int(size) < self.min_size:
+            return False
+        # An insertion at an inferred position (chain-placed or rescued) is
+        # routed with or without a PA name; any other only without one.
+        if info.get('PACLASS') not in INFERRED_PLACE_CLASSES and carrier_has_pa(line, ends[7] + 1):
             return False
         self.ids.add(row_id)
         return True
@@ -296,7 +442,7 @@ def combine(paths, output, split=None):
                 sv.write_vcf_header(other, metadata, samples, 'small')
             with ordered.open() as source:
                 for raw in source:
-                    row = raw.split('\t', 1)[1]
+                    row = shorten_sample_columns(raw.split('\t', 1)[1])
                     if other is not None and split[0](row):
                         other.write(row)
                         stats[1].add(row)
@@ -370,6 +516,7 @@ def _combine_sorted(path, output, metadata, samples, contig_order, split=None, s
                 other_body = other.tell()
 
             def write(line):
+                line = shorten_sample_columns(line)
                 if other is not None and split[0](line):
                     other.write(line + b'\n')
                     stats and stats[1].add(line)
@@ -490,7 +637,27 @@ def publish(output, mode, *, sv_input=None, snp_input=None, indel_input=None,
     if large_singleton_size and mode != 'snp':
         route = LargeSingletons(large_singleton_size)
         splits[str(targets[0])] = (route, large_singleton_path(output, large_singleton_size))
-    if mode in ('svindel', 'all'):
+    if splits and mode in ('svindel', 'all'):
+        # The rows nested in a moved insertion (at any depth: an indel row on
+        # it, an SNP row on that) leave the indel and SNP files too, so one
+        # file after the other: each needs the IDs moved before it. They are
+        # appended to the singleton file after its SV rows.
+        singletons = splits[str(targets[0])][1]
+        tables = combine([sources[0]], targets[0], splits[str(targets[0])])
+        parts = []
+        for source, target in zip(sources[1:], targets[1:]):
+            route.keep()
+            part = singletons.with_name(f'{singletons.name}.{target.name.split(".")[1]}.part')
+            parts.append(part)
+            for path, table in combine([source], target, (route, part)):
+                # The singleton file's rows from this file, by their own kinds.
+                tables.append((singletons if path == str(part) else path, table))
+        appended = append_vcf_rows(singletons, parts)
+        for part in parts:
+            part.unlink()
+        print(f'[cohort-merge] {appended} indel/SNP row(s) nested in large singleton insertions '
+              f'appended to {singletons}', flush=True)
+    elif mode in ('svindel', 'all'):
         # One process per category file: each combine is a separate stream.
         from concurrent.futures import ProcessPoolExecutor
         with ProcessPoolExecutor(max_workers=len(targets)) as pool:
@@ -501,8 +668,13 @@ def publish(output, mode, *, sv_input=None, snp_input=None, indel_input=None,
         tables = combine(sources, targets[0], splits.get(str(targets[0])))
     for _route, path in splits.values():
         rows = sum(1 for line in open(path) if not line.startswith('#'))
-        print(f'[cohort-merge] large singleton insertions (NSUP=1, >= {large_singleton_size} bp): '
+        print(f'[cohort-merge] large singleton insertions and deletions (NSUP=1, >= {large_singleton_size} bp, '
+              f'carrier without a PA name, chain-placed or rescued) and the rows nested in them: '
               f'{rows} row(s) in {path}', flush=True)
+        previous = previous_large_singleton_path(output, large_singleton_size)
+        if previous.is_file():
+            print(f'[cohort-merge] WARNING: {previous} is the singleton file of an earlier merge '
+                  f'(previous name); {Path(path).name} replaces it', flush=True)
     merge_stats.write_summary(output, tables)
     if sample_vcfs is None:
         try:
@@ -521,7 +693,7 @@ def publish(output, mode, *, sv_input=None, snp_input=None, indel_input=None,
 
 
 def run(output, mode='svonly', *, listing=None, paths=None, processes=1, cutoff=20,
-        merge_distance=500, size_similarity=.5, sequence_similarity=.5, var_in_insert=100,
+        merge_distance=500, size_similarity=.5, sequence_similarity=.7, var_in_insert=100,
         kmermatch=sv.DEFAULT_KMERMATCH, dry_run=False, keep_merge_tmpdir=False,
         ignore_full_locus_dup_insertions=True, exact=None, reference_fastas=(),
         realignment=True, shift=True, large_singleton_size=LARGE_SINGLETON_SIZE):
@@ -565,7 +737,7 @@ def run(output, mode='svonly', *, listing=None, paths=None, processes=1, cutoff=
 # that does not apply to the plan's mode does nothing.
 
 def merge_plan(output, mode, paths, *, cutoff=20, merge_distance=500, size_similarity=.5,
-               sequence_similarity=.5, var_in_insert=100, kmermatch=sv.DEFAULT_KMERMATCH,
+               sequence_similarity=.7, var_in_insert=100, kmermatch=sv.DEFAULT_KMERMATCH,
                ignore_full_locus_dup_insertions=True, exact=None, reference_fastas=(),
                realignment=True, shift=True, partial_merge=False,
                large_singleton_size=LARGE_SINGLETON_SIZE,
@@ -724,7 +896,7 @@ def main(argv=None):
     parser.add_argument('--svcutoff', type=int, default=20)
     parser.add_argument('--merge-distance', type=int, default=500)
     parser.add_argument('--size-similarity', type=float, default=.5)
-    parser.add_argument('--sequence-similarity', type=float, default=.5)
+    parser.add_argument('--sequence-similarity', type=float, default=.7)
     parser.add_argument('--var-in-insert', type=int, default=100)
     parser.add_argument('--kmermatch', default=sv.DEFAULT_KMERMATCH)
     parser.add_argument('--reference-fasta', action='append', default=[],
@@ -750,9 +922,12 @@ def main(argv=None):
     parser.add_argument('--cleanup-tmpdir', action='append', default=[],
                         help='publish: remove this merge directory after all final VCFs are written')
     parser.add_argument('--large-singleton-size', type=int, default=LARGE_SINGLETON_SIZE, metavar='BP',
-                        help='publish the insertions of at least BP that one haplotype carries (NSUP=1) '
-                             'to cohort.sv.<BP>singleton.vcf (10Ksingleton for 10000) instead of '
-                             f'cohort.sv.vcf; 0 keeps them in cohort.sv.vcf (default {LARGE_SINGLETON_SIZE})')
+                        help='publish the insertions and deletions of at least BP that one haplotype carries (NSUP=1) '
+                             'without a PA name (FORMAT/ALLELENAME ".": called between alignments) '
+                             'or at an inferred position (PACLASS consecutivedup or anchorplaced), '
+                             'and every row nested in them, '
+                             'to cohort.unusesingleton.vcf instead of cohort.sv/indel/snp.vcf; '
+                             f'0 keeps them (default {LARGE_SINGLETON_SIZE})')
     args = parser.parse_args(argv)
     if args.large_singleton_size < 0:
         parser.error('--large-singleton-size cannot be negative')

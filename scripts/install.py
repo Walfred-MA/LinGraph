@@ -352,6 +352,18 @@ def standalone_dependency_flags(
     dependency_prefix: Optional[Path],
 ) -> Tuple[List[str], List[str]]:
     """Return compile/link flags for standalone tools with native libraries."""
+    if directory.name == "BlockMatchDP":
+        # Reads gzipped FASTA through zlib: the environment's when it has the
+        # headers, else the system's.
+        if dependency_prefix is None:
+            return [], ["-lz"]
+        prefix = dependency_prefix.expanduser().resolve()
+        if not (prefix / "include" / "zlib.h").is_file():
+            return [], ["-lz"]
+        library_dir = prefix / "lib"
+        return [f"-I{prefix / 'include'}"], [
+            f"-L{library_dir}", f"-Wl,-rpath,{library_dir}", "-lz",
+        ]
     if directory.name != "KmerRegionHotspot":
         return [], []
     if dependency_prefix is None:

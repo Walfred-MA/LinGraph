@@ -317,9 +317,11 @@ def read_events(vcf, stats, restated=None):
                     bases = '' if q1 == q0 else orient(sequence, qstrand)
                     if len(bases) != q1 - q0:
                         stats['sv_seq_length_mismatch'] += 1
-                    # 'dup': a full-locus-dup copy; other calls inside its
-                    # query span restate it relative to the source locus.
-                    kind_name = 'dup' if info.get('PACLASS') == 'fulllocusdup' else 'sv'
+                    # 'dup': a full-locus-dup copy, or a joined run of
+                    # consecutive source-locus pieces (consecutivedup); other
+                    # calls inside its query span restate it relative to the
+                    # source locus.
+                    kind_name = 'dup' if info.get('PACLASS') in ('fulllocusdup', 'consecutivedup') else 'sv'
                     if restated is not None and sample.get('LIFTCATEGORY') in DUP_LIFT_CATEGORIES:
                         restated.add(fields[2])
                     yield chrom, pos, end, bases, contig, q0, q1, qstrand, kind_name, fields[2]
@@ -345,7 +347,14 @@ def assign(runs, events, query, stats, unassigned):
     by_contig = defaultdict(list)
     for run in runs:
         by_contig[run.contig].append(run)
-    starts = {contig: [run.qs for run in values] for contig, values in by_contig.items()}
+    starts, reach = {}, {}
+    for contig, values in by_contig.items():
+        values.sort(key=lambda run: run.qs)
+        starts[contig] = [run.qs for run in values]
+        # reach[i]: the largest query end of runs 0..i.
+        reach[contig] = ends = []
+        for run in values:
+            ends.append(max(run.qe, ends[-1]) if ends else run.qe)
     for event in events:
         chrom, r0, r1, bases, contig, q0, q1, qstrand, kind, row = event
         if kind == 'sv' and q1 > q0 and contig in query:
@@ -353,21 +362,25 @@ def assign(runs, events, query, stats, unassigned):
             if actual.upper() != bases.upper():
                 stats['seq_vs_querycoord_mismatch'] += 1
         candidates = by_contig.get(contig, [])
-        index = bisect_right(starts.get(contig, []), q0) - 1
+        reached = reach.get(contig, [])
+        probe = bisect_right(starts.get(contig, []), q0) - 1
         chosen = None
         # Runs are disjoint on the query, but a boundary point (e.g. a pure
-        # deletion) can touch two; the reference interval decides, then the
-        # QUERYCOORD strand (at a strand switch both runs can hold the span).
-        for probe in (index, index - 1, index + 1):
-            if 0 <= probe < len(candidates):
-                run = candidates[probe]
-                if (run.qs <= q0 and q1 <= run.qe and run.path == chrom
-                        and run.rs <= r0 and r1 <= run.re):
-                    if chosen is None:
-                        chosen = run
-                    if run.qstrand == qstrand:
-                        chosen = run
-                        break
+        # deletion) can touch several: the run ending there, every deletion
+        # run at it and the run starting there. Try each run starting at or
+        # before q0, back to the first no earlier run reaches q1 from; the
+        # reference interval decides, then the QUERYCOORD strand (at a strand
+        # switch both runs can hold the span).
+        while probe >= 0 and reached[probe] >= q1:
+            run = candidates[probe]
+            if (run.qs <= q0 and q1 <= run.qe and run.path == chrom
+                    and run.rs <= r0 and r1 <= run.re):
+                if chosen is None:
+                    chosen = run
+                if run.qstrand == qstrand:
+                    chosen = run
+                    break
+            probe -= 1
         if chosen is None:
             stats[f'unassigned_{kind}_observations'] += 1
             unassigned.append(event)

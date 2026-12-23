@@ -16,7 +16,7 @@ both are treated as anchored. BlockMatchDP must be built
 | Step | Threads |
 | --- | --- |
 | k-mer blocks (`kmer_blocks.py`): repeat-unit copies from 31-mers seen < 255 times in the reference; reference and query cut at the same time | 2 processes |
-| BlockMatchDP k-mer matching (`--pair-score log --gap-factor 0.1`) | `-t` |
+| BlockMatchDP k-mer matching (`--pair-score log --gap-factor 0.1 --pair-mismatch 1`) | `-t` |
 | Per-block base alignment (each paired copy with ±15 kb flanks, minimap2) | `-t` worker processes |
 | Gap relocation (every query gap mapped to the whole reference) | minimap2 `-t` |
 | Merge, trim, graph CIGAR | 1 |

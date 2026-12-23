@@ -15,7 +15,8 @@ separate so a zero-query-gap tandem boundary can be inspected. Finite GenomeLift
 overlapping ``-inf`` rows; the remaining ``-inf`` rows are assigned by the
 same complete-alignment score and >=1000 threshold used by graphreftovcf.py.
 Query gaps are selected when their weighted cost is strictly below
-``--maximum-gap`` (default 1,000,000): uppercase A/C/G/T costs one per base,
+``--maximum-gap`` (default 500,000; the same value bounds the two-sided
+alignment below and the deletions derived from the elected map): uppercase A/C/G/T costs one per base,
 lowercase a/c/g/t costs ten, and any ambiguous base makes the cost infinite.
 There is no minimum base count, fraction filter, or short-gap exception.
 For tandem copies, the same weighted cutoff applies to the complete inserted
@@ -24,7 +25,7 @@ query sequence, including the projected duplicate and any intervening gap.
 The neighboring GenomeLift rows select the higher-priority side from columns
 13/14.  When the two graph-CIGAR edges describe a positive gap on the same
 reference contig in the same direction, and the smaller of the query and
-reference gaps is strictly smaller than 1 Mb, the complete gaps are aligned with 100-bp
+reference gaps is strictly smaller than ``--maximum-gap``, the complete gaps are aligned with 100-bp
 anchors on both sides.  No reference/query gap-size ratio is required.  Otherwise
 the reference is extended away from the higher-priority block using the same
 size rule as the raw-reference flank rescue in
@@ -117,8 +118,11 @@ def default_pseudolinear_path(output_path: str) -> str:
 
 
 DEFAULT_ANCHOR = 100
-DEFAULT_MAXIMUM_GAP = 1_000_000
-MAXIMUM_TWO_SIDED_GAP = 1_000_000
+# --maximum-gap: the largest insertion or deletion this stage makes (500 kb
+# since 2026-11-17; 1 Mb until 2026-11-16, then 2 Mb for one day). One value bounds the query gaps that are filled,
+# the two-sided alignment of a gap, and the deletions derived between two
+# mapped blocks.
+DEFAULT_MAXIMUM_GAP = 500_000
 DEFAULT_REFERENCE_EXTENSION = 10_000
 DEFAULT_MAX_IMPUTE = 10_000
 OWNERSHIP_TIER_UNMAPPED = 0
@@ -1306,7 +1310,7 @@ def discover_gap_tasks(
                 and reference_gap_size is not None
                 and 0 < reference_gap_size
                 # The smaller of the two gaps sets the size cut.
-                and min(gap_size, reference_gap_size) < MAXIMUM_TWO_SIDED_GAP
+                and min(gap_size, reference_gap_size) < maximum_gap
             ):
                 mode = "bounded"
                 stats["bounded_reference"] += 1
@@ -3060,22 +3064,48 @@ def _read_location_assignments(path: str) -> List[dict]:
     return rows
 
 
+# Two PRIMARY rows next to each other on the query but further apart than this
+# on the reference are not taken as the flanks of a deletion: in repeated
+# regions one of them is placed on a look-alike locus (chr9: blocks at 41 Mb
+# and 79 Mb side by side, which made the centromere and the 28 Mb satellite
+# block between them "deleted"). The distance is --maximum-gap, which also
+# bounds fillable gaps; this name is its default.
+ELECTED_DELETION_MAX_REFERENCE_GAP = DEFAULT_MAXIMUM_GAP
+
+
 def elected_map_deletions(
     pseudo_linear_path: str,
     reference_index: Mapping[str, Tuple[int, int, int, int]],
     query_genome: str,
     represented_deletions: Iterable[Tuple[str, int, int]] = (),
+    maximum_reference_gap: Optional[int] = None,
 ) -> Tuple[List[Tuple[SyntheticDeletionRow, dict]], Dict[str, int]]:
     """Deletions implied by the elected location layer.
 
     Along each query contig, two PRIMARY rows joined on the query only through
     elected INSERTION/DELETION rows (no query gap, overlap or UNMAPPED row)
-    on the same reference contig and traversal direction, with a positive
-    reference gap between their edges, delete that gap minus the reference
-    the elected rows (or existing deletion rows) already map. An insertion
-    between them makes the event an insertion plus deletion. Returns each
-    deletion with its left PRIMARY row.
+    on the same reference contig, with a positive reference gap between
+    them, delete that gap minus the reference the elected rows (or existing
+    deletion rows) already map. An insertion between them makes the event an
+    insertion plus deletion. Returns each deletion with its left PRIMARY row.
+
+    The gap of two rows traversed in the same direction lies between the
+    edges the query crosses (the left row's exit, the right row's entry; a
+    step backwards on the reference gives none). Two rows traversed in
+    opposite directions (an inversion breakpoint) are flanks too: their gap
+    is the reference between the two rows, whichever comes first.
+
+    A pair whose reference gap exceeds MAXIMUM_REFERENCE_GAP (--maximum-gap;
+    default ELECTED_DELETION_MAX_REFERENCE_GAP) is not a pair of flanks and
+    gives no deletion.
+
+    A reference base is deleted once per haplotype. Where the gaps of several
+    such pairs span the same unmapped reference (two contigs bridging one
+    unassembled region), the pair with the smallest gap gets the deletion and
+    the others only what is left; each pair used to report it again.
     """
+    if maximum_reference_gap is None:
+        maximum_reference_gap = ELECTED_DELETION_MAX_REFERENCE_GAP
     rows = _read_location_assignments(pseudo_linear_path)
     coverage: Dict[str, List[Tuple[int, int]]] = {}
     for row in rows:
@@ -3101,12 +3131,16 @@ def elected_map_deletions(
         "positive_query_gap_bases_skipped": 0,
         "query_overlaps_skipped": 0,
         "insertion_joined_gaps": 0,
+        "reference_bases_deleted_by_another_pair": 0,
+        "opposite_direction_gaps": 0,
+        "reference_gaps_over_limit": 0,
+        "reference_gap_bases_over_limit": 0,
     }
     by_contig: Dict[str, List[dict]] = {}
     for row in rows:
         by_contig.setdefault(row["query"].chrom, []).append(row)
     output: List[Tuple[SyntheticDeletionRow, dict]] = []
-    seen: set = set()
+    candidates: list = []
     for contig in sorted(by_contig):
         ordered = sorted(
             by_contig[contig],
@@ -3141,55 +3175,79 @@ def elected_map_deletions(
                 continue
             left_ref, right_ref = pair_left["reference"], right["reference"]
             left_same = pair_left["query"].strand == left_ref.strand
-            if (
-                left_ref.chrom != right_ref.chrom
-                or left_same != (right["query"].strand == right_ref.strand)
-            ):
+            if left_ref.chrom != right_ref.chrom:
                 continue
             path = _resolve_reference_path(left_ref.chrom, reference_index)
             if path is None:
                 continue
-            if left_same:
+            opposite = left_same != (right["query"].strand == right_ref.strand)
+            if opposite:
+                gap_start = min(left_ref.end, right_ref.end)
+                gap_end = max(left_ref.start, right_ref.start)
+            elif left_same:
                 gap_start, gap_end = left_ref.end, right_ref.start
             else:
                 gap_start, gap_end = right_ref.end, left_ref.start
             if gap_end <= gap_start:
                 continue
+            if gap_end - gap_start > maximum_reference_gap:
+                stats["reference_gaps_over_limit"] += 1
+                stats["reference_gap_bases_over_limit"] += gap_end - gap_start
+                continue
             stats["positive_reference_gaps"] += 1
+            stats["opposite_direction_gaps"] += opposite
             stats["reference_gap_bases"] += gap_end - gap_start
-            uncovered = _subtract_coverage(gap_start, gap_end, coverage.get(path, ()))
-            uncovered_bases = sum(end - start for start, end in uncovered)
-            stats["reference_gap_covered_bases"] += (
-                gap_end - gap_start - uncovered_bases
-            )
-            if uncovered and insertion_between:
-                stats["insertion_joined_gaps"] += 1
-            query_point = pair_left["query"].end
             reference_name = (
                 pair_left.get("reference_pa")
                 if pair_left.get("reference_pa") not in {None, "", "."}
                 else right.get("reference_pa", ".")
             )
-            for deletion_start, deletion_end in uncovered:
-                key = (path, deletion_start, deletion_end, contig, query_point)
-                if key in seen:
-                    continue
-                seen.add(key)
-                safe_path = re.sub(r"[^A-Za-z0-9]+", "p", path).strip("p")
-                output.append((SyntheticDeletionRow(
-                    query_name=(
-                        f"DEL{safe_path}p{deletion_start}p{deletion_end}_"
-                        f"{query_genome}_{len(output) + 1}"
-                    ),
-                    query_coord=core.Coord(
-                        contig, query_point, query_point,
-                        pair_left["query"].strand,
-                    ),
-                    ref_name=reference_name,
-                    ref_coord=core.Coord(path, deletion_start, deletion_end, "+"),
-                ), pair_left))
-                stats["reference_deletions"] += 1
-                stats["reference_deletion_bases"] += deletion_end - deletion_start
+            candidates.append((
+                gap_end - gap_start, contig, pair_left["query"].end, path,
+                gap_start, gap_end, insertion_between, reference_name, pair_left,
+            ))
+
+    # The smallest gap first: the most specific pair of flanks owns a deleted
+    # stretch; a wider gap spanning it keeps only the rest.
+    deleted: Dict[str, List[Tuple[int, int]]] = {}
+    candidates.sort(key=lambda item: item[:6])
+    for (
+        _size, contig, query_point, path, gap_start, gap_end,
+        insertion_between, reference_name, pair_left,
+    ) in candidates:
+        unmapped = _subtract_coverage(gap_start, gap_end, coverage.get(path, ()))
+        already = deleted.get(path, [])
+        uncovered = [
+            piece for start, end in unmapped
+            for piece in _subtract_coverage(start, end, already)
+        ] if already else unmapped
+        stats["reference_gap_covered_bases"] += (
+            gap_end - gap_start - sum(end - start for start, end in unmapped)
+        )
+        stats["reference_bases_deleted_by_another_pair"] += (
+            sum(end - start for start, end in unmapped)
+            - sum(end - start for start, end in uncovered)
+        )
+        if uncovered and insertion_between:
+            stats["insertion_joined_gaps"] += 1
+        for deletion_start, deletion_end in uncovered:
+            safe_path = re.sub(r"[^A-Za-z0-9]+", "p", path).strip("p")
+            output.append((SyntheticDeletionRow(
+                query_name=(
+                    f"DEL{safe_path}p{deletion_start}p{deletion_end}_"
+                    f"{query_genome}_{len(output) + 1}"
+                ),
+                query_coord=core.Coord(
+                    contig, query_point, query_point,
+                    pair_left["query"].strand,
+                ),
+                ref_name=reference_name,
+                ref_coord=core.Coord(path, deletion_start, deletion_end, "+"),
+            ), pair_left))
+            stats["reference_deletions"] += 1
+            stats["reference_deletion_bases"] += deletion_end - deletion_start
+        if uncovered:
+            deleted[path] = _merge_intervals(already + uncovered)
     return output, stats
 
 
@@ -3752,7 +3810,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--anchor", type=int, default=DEFAULT_ANCHOR)
     parser.add_argument(
         "--maximum-gap", type=int, default=DEFAULT_MAXIMUM_GAP,
-        help="exclusive query-gap cost limit (ACGT x1, acgt x10; ambiguity rejected)",
+        help="maximum insertion/deletion size of this stage (default "
+             f"{DEFAULT_MAXIMUM_GAP}): exclusive query-gap cost limit (ACGT x1, "
+             "acgt x10; ambiguity rejected), the limit of two-sided gap "
+             "alignment, and the largest reference gap between two mapped "
+             "blocks that is called a deletion",
     )
     parser.add_argument(
         "--minimum-unmasked", type=int, default=None,
@@ -4080,6 +4142,7 @@ def run(args: argparse.Namespace) -> int:
             primary_reference_index,
             query_genome,
             represented_deletions,
+            args.maximum_gap,
         )
         emitted_deletions, rendered_deletion_bases = append_elected_deletions(
             output_path, pseudo_linear_path, deletions, chrom_lengths,
@@ -4092,7 +4155,15 @@ def run(args: argparse.Namespace) -> int:
             "[fill_graphcigartoref_gaps] elected-map deletions: "
             f"{emitted_deletions} row(s) ({rendered_deletion_bases} bp), "
             f"{deletion_stats['insertion_joined_gaps']} joined through an "
-            "elected insertion (insertion plus deletion)\n"
+            "elected insertion (insertion plus deletion); "
+            f"{deletion_stats['opposite_direction_gaps']} gap(s) lie between "
+            "blocks traversed in opposite directions; "
+            f"{deletion_stats['reference_gaps_over_limit']} pair(s) further "
+            f"apart than {args.maximum_gap} bp on the "
+            f"reference ({deletion_stats['reference_gap_bases_over_limit']} "
+            "bp) gave no deletion; "
+            f"{deletion_stats['reference_bases_deleted_by_another_pair']} bp "
+            "were already deleted by a closer pair\n"
         )
     deletion_elapsed = time.monotonic() - deletion_started
     sys.stderr.write(

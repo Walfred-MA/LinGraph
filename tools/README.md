@@ -306,7 +306,9 @@ confirmed finished chromosomes are skipped.
 `tools/largeSingletonFilter` (C++, built by `install.py`) removes insertions
 (`SVTYPE=INS`) of at least `-s` bp (default 10000; `MAXSIZE`, else `|SVLEN|`)
 that exactly one haplotype carries (`NSUP=1`; without `NSUP`, one sample column
-with a GT other than `0`/`.`) from a merged `cohort.sv.vcf`. Deletions and other types are kept.
+with a GT other than `0`/`.`) from a merged `cohort.sv.vcf`, unless the carrier
+has a PA name (its `ALLELENAME` is not `.`: the insertion was called inside one
+alignment, not between alignments). Deletions and other types are kept.
 Rows nested in a removed insertion (CHROM = its ID, at any depth) go with it;
 `-c IN OUT` does the same in the indel file, and `-l IN OUT` in the SNP file
 (its rows never hold other rows, so it is read once instead of twice). Plain or `.gz` input;
@@ -327,9 +329,11 @@ insertion's sequence is declared as a contig) are dropped; the outputs gain a
 
 The pipeline does not call this tool: every merge (LinGraph, the cohort
 pipeline, `cohort_vcf_merge.py`, `merge_grvcfs.py`) already publishes the
-insertions of at least 10 kb with `NSUP=1` to `cohort.sv.10Ksingleton.vcf`
+insertions and deletions of at least 10 kb with `NSUP=1` and no PA name (or at
+an inferred position: chain-placed, `PACLASS=consecutivedup`, or rescued,
+`PACLASS=anchorplaced`) to `cohort.unusesingleton.vcf`
 instead of `cohort.sv.vcf`, while writing it (no second pass, no copy).
-`cohort.sv.vcf` plus `cohort.sv.10Ksingleton.vcf` is the whole SV merge;
+`cohort.sv.vcf` plus `cohort.unusesingleton.vcf` is the whole SV merge;
 everything downstream, the GFA/GAF export included, reads `cohort.sv.vcf`.
 `cohort.indel.vcf` and `cohort.snp.vcf` are unaffected (a one-carrier
 insertion has no nested rows or insertion SNPs). `--large-singleton-size BP`
@@ -337,7 +341,7 @@ changes the size; `0` keeps them in `cohort.sv.vcf`. Tools that compare the
 merge with its inputs (lossless checks, `split`) need both SV files.
 
 The graph does not contain these rows, so the graph export passes
-`cohort.sv.10Ksingleton.vcf` to `GrvcfGraph --excluded-vcf`: a carrier's GAF
+`cohort.unusesingleton.vcf` to `GrvcfGraph --excluded-vcf`: a carrier's GAF
 record ends before each such insertion and the next starts after it
 (`excluded_row` in `SAMPLE.gaf.breaks.tsv`), instead of the whole run failing on
 the missing bases. Its other bases stay in the GAF.

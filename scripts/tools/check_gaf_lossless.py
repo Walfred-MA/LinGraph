@@ -40,8 +40,11 @@ REPORT_FIELDS = ('status', 'query', 'path_start', 'path_end', 'query_length',
                  'hamming', 'expected_context', 'walked_context')
 try:
     import numpy as np
-except ImportError:          # pragma: no cover - plain loops instead
-    np = None
+except ImportError as _error:
+    raise ImportError(
+        'check_gaf_lossless.py requires numpy; install it with '
+        '`python install.py` or `python -m pip install numpy`'
+    ) from _error
 
 SEGMENTS = {}
 LINKS = set()   # canonical link keys (_link) of the L lines the GAF paths need
@@ -149,16 +152,12 @@ def load_segments(gfa, gafs, processes=1):
 def _first_mismatch(expected, walked):
     """(index of the first differing base, Hamming distance or None)."""
     same = len(expected) == len(walked)
-    if np is not None:
-        a = np.frombuffer(expected.encode(), dtype=np.uint8)
-        b = np.frombuffer(walked.encode(), dtype=np.uint8)
-        n = min(len(a), len(b))
-        diff = np.flatnonzero(a[:n] != b[:n])
-        first = int(diff[0]) if len(diff) else n
-        return first, (int(len(diff)) if same else None)
-    first = next((i for i, (x, y) in enumerate(zip(expected, walked)) if x != y),
-                 min(len(expected), len(walked)))
-    return first, (sum(x != y for x, y in zip(expected, walked)) if same else None)
+    a = np.frombuffer(expected.encode(), dtype=np.uint8)
+    b = np.frombuffer(walked.encode(), dtype=np.uint8)
+    n = min(len(a), len(b))
+    diff = np.flatnonzero(a[:n] != b[:n])
+    first = int(diff[0]) if len(diff) else n
+    return first, (int(len(diff)) if same else None)
 
 
 def spell(path, start, end):

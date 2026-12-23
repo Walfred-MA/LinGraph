@@ -3,7 +3,12 @@
 
 Reference coverage comes from the VCF's 0-based, half-open
 ``##referenceCoverage`` records. Query coverage comes from column 3 of the
-seven-column ``graphcigartoref_persample.py`` output. When the VCF declares
+seven-column ``graphcigartoref_persample.py`` output, supplemented by emitted
+VCF query spans belonging to main-path INSERTION mappings. These placements
+can contain sequence absent from the graph-CIGAR rows. Header assignments
+alone are not proof that an insertion was emitted: require a record's PAMAP
+and the selected sample's ASSEMBLYCONTIG/QUERYCOORD, clipped to that mapping.
+Alternative-source and UNMAPPED mappings add no coverage. When the VCF declares
 ``##querySequenceAlphabetFilter=ACGT_only``, a graph-CIGAR row containing an
 ambiguous query base is treated exactly as graphreftovcf treats it: the whole
 row is excluded from query coverage and assigned to the ``N_gap`` cause.
@@ -171,6 +176,7 @@ class VcfCoverage:
     by_sample: Dict[str, Dict[str, List[Interval]]]
     query_alphabet_filter: str
     alternative_loci: Set[str] = field(default_factory=set)
+    insertion_mappings: Dict[str, List[Tuple[str, str, int, int]]] = field(default_factory=dict)
 
 
 def read_vcf_reference_coverage(path: str) -> VcfCoverage:
@@ -182,6 +188,8 @@ def read_vcf_reference_coverage(path: str) -> VcfCoverage:
     interval_count = None
     header_samples = []
     alternative_loci: Set[str] = set()
+    insertion_mappings = defaultdict(list)
+    mapping_coordinate_system = ""
     with open_text(path) as handle:
         for raw in handle:
             line = raw.rstrip("\r\n")
@@ -189,6 +197,21 @@ def read_vcf_reference_coverage(path: str) -> VcfCoverage:
                 break
             if line.startswith("#CHROM\t"):
                 header_samples = line.split("\t")[9:]
+            if line.startswith("##pseudoLinearMappingCoordinateSystem="):
+                mapping_coordinate_system = line.split("=", 1)[1].strip()
+            if line.startswith("##pseudoLinearMapping=<") and line.endswith(">"):
+                fields = parse_meta_fields(line[len("##pseudoLinearMapping=<"):-1])
+                if fields.get("Path") == "pri" and fields.get("Category") == "INSERTION":
+                    # Unanchored/report-only rows cannot place query bases.
+                    if fields.get("Reference", ".") != ".":
+                        query = COORD_RE.fullmatch(fields.get("Query", ""))
+                        if (query is None or int(query[3]) < int(query[2])
+                                or parse_coord(fields["Reference"]) is None
+                                or not fields.get("ID") or not fields.get("Sample")):
+                            raise ValueError(f"malformed pseudoLinearMapping in {path}: {line}")
+                        insertion_mappings[fields["ID"]].append(
+                            (fields["Sample"], query[1], int(query[2]), int(query[3]))
+                        )
             if line.startswith("##alternativeLocus=<") and line.endswith(">"):
                 fields = parse_meta_fields(line[len("##alternativeLocus=<"):-1])
                 if fields.get("ID"):
@@ -220,6 +243,8 @@ def read_vcf_reference_coverage(path: str) -> VcfCoverage:
             f"unsupported reference coverage coordinate system: "
             f"{coordinate_system!r}"
         )
+    if insertion_mappings and mapping_coordinate_system != "0-based-half-open":
+        raise ValueError(f"unsupported or missing pseudoLinearMapping coordinate system: {mapping_coordinate_system!r}")
     if interval_count is not None and (by_sample or interval_count == 0):
         for sample in header_samples:
             by_sample.setdefault(sample, {})
@@ -231,7 +256,78 @@ def read_vcf_reference_coverage(path: str) -> VcfCoverage:
             contig: merge_intervals(intervals)
             for contig, intervals in by_contig.items()
         }
-    return VcfCoverage(normalized, alphabet_filter, alternative_loci)
+    return VcfCoverage(normalized, alphabet_filter, alternative_loci, dict(insertion_mappings))
+
+
+def read_called_insertion_query_rows(
+    path: str, coverage: VcfCoverage, sample: str,
+    lengths: Mapping[str, int], aliases: Mapping[str, str],
+) -> List[Tuple[str, int, int]]:
+    """Actual emitted insertion spans, not every elected header assignment.
+
+    Keep observation boundaries until the alphabet filter has been applied.
+    Merging touching spans earlier could reject a good observation because a
+    different observation contains N. For legacy VCFs, add nothing.
+    """
+    mappings = {}
+    for identifier, entries in coverage.insertion_mappings.items():
+        for entry_sample, name, start, end in entries:
+            if entry_sample != sample or end == start:
+                continue
+            contig = resolve_contig(name, aliases)
+            if contig is None or contig not in lengths or not 0 <= start < end <= lengths[contig]:
+                raise ValueError(f"invalid insertion query interval for {sample}: {name}:{start}-{end}")
+            mappings.setdefault(identifier, []).append((contig, start, end))
+    if not mappings:
+        return []
+    rows = set()
+    sample_column = None
+    with open_text(path) as handle:
+        for raw in handle:
+            if raw.startswith("#CHROM\t"):
+                columns = raw.rstrip("\r\n").split("\t")
+                if sample not in columns[9:]:
+                    raise ValueError(f"sample {sample!r} absent from VCF sample columns")
+                sample_column = columns.index(sample, 9)
+            if raw.startswith("#"):
+                continue
+            fields = raw.rstrip("\r\n").split("\t")
+            if sample_column is None or len(fields) <= sample_column:
+                raise ValueError(f"missing VCF sample column in {path}")
+            if fields[6] not in ("PASS", "."):
+                continue
+            match = re.search(r"(?:^|;)PAMAP=([^;]+)", fields[7])
+            placed = [iv for identifier in match[1].split(",") for iv in mappings.get(identifier, ())] if match else []
+            if not placed:
+                continue
+            values = dict(zip(fields[8].split(":"), fields[sample_column].split(":")))
+            if not any(allele not in ("0", ".", "") for allele in re.split(r"[/|]", values.get("GT", "."))):
+                continue
+            if not all(key in values for key in ("ASSEMBLYCONTIG", "QUERYCOORD")):
+                raise ValueError(f"called insertion lacks query coordinates: {fields[2]}")
+            names = values["ASSEMBLYCONTIG"].split(",")
+            coords = values["QUERYCOORD"].split(",")
+            if len(names) != len(coords):
+                raise ValueError(f"mismatched query observation counts: {fields[2]}")
+            for name, coord in zip(names, coords):
+                # The caller escapes the event contig, then escapes FORMAT
+                # fields while transposing observations. Undo both layers.
+                for _ in range(2):
+                    for encoded, decoded in (("@0A", "\n"), ("@09", "\t"), ("@2C", ","), ("@3B", ";"), ("@3A", ":"), ("@40", "@")):
+                        name = name.replace(encoded, decoded)
+                contig = resolve_contig(name, aliases)
+                interval = re.fullmatch(r"(\d+)-(\d+)[+-]", coord)
+                # SNPs/deletions have a query point and add no inserted span.
+                if re.fullmatch(r"\d+[+-]", coord):
+                    continue
+                if (interval is None or contig not in lengths
+                        or not 0 <= int(interval[1]) <= int(interval[2]) <= lengths[contig]):
+                    raise ValueError(f"invalid emitted query interval: {name}:{coord}")
+                start, end = map(int, interval.groups())
+                for mapped_contig, lo, hi in placed:
+                    if contig == mapped_contig and min(end, hi) > max(start, lo):
+                        rows.add((contig, max(start, lo), min(end, hi)))
+    return sorted(rows)
 
 
 def choose_sample(coverage: VcfCoverage, requested: Optional[str]) -> str:
@@ -781,6 +877,11 @@ def main() -> int:
             query_rows = read_graphcigar_query_rows(
                 args.graphcigar, query_lengths, query_aliases,
             )
+            insertion_rows = read_called_insertion_query_rows(
+                args.vcf, vcf_coverage, sample, query_lengths, query_aliases,
+            )
+            query_rows.extend(insertion_rows)
+            log(f"included {len(insertion_rows)} emitted main-path insertion query spans")
             scan_threads = min(args.threads, max(1, len(query_lengths)))
             log(
                 f"scanning query FASTA for ambiguous/N runs across "

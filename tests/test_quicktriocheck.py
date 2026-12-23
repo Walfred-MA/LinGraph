@@ -6,6 +6,8 @@ import tempfile
 import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'benchmark' / 'QuickTriocheck.py'
+# A child call away from the ends of its assembly contig passes the query-edge trim.
+QUERY_FORMAT, QUERY_SAMPLE = 'GT:ASSEMBLYCONTIG:QUERYCOORD', '1:ctg:100000-100010+'
 
 
 class ChildHaplotypeSummaryTests(unittest.TestCase):
@@ -14,6 +16,10 @@ class ChildHaplotypeSummaryTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.paths = {}
+        self.query_paths = self.root / 'query_paths.txt'
+        (self.root / 'child.fa.fai').write_text('ctg\t200000\t5\t60\t61\n')
+        self.query_paths.write_text(''.join(
+            f'{name} {self.root}/child.fa\n' for name in ('child_h1', 'child_h2', 'first/child', 'second/child', 'third/child')))
         self.write('child_h1', [self.sv(5001, 'edge'), self.sv(20001, 'maternal'),
                               self.sv(30001, 'both', 'INS', 80),
                               self.sv(40001, 'childonly', size=-100),
@@ -29,10 +35,10 @@ class ChildHaplotypeSummaryTests(unittest.TestCase):
     @staticmethod
     def sv(pos, identifier, kind='DEL', size=-60, original=False):
         end = pos + abs(size) if kind == 'DEL' else pos
-        fmt, sample = 'GT', '1'
+        fmt, sample = QUERY_FORMAT, QUERY_SAMPLE
         if original:
-            fmt = 'GT:TYPE:SIZE:EXTENDGRAPHCIGAR'
-            sample = f'1:{kind}:{size}:>{abs(size)}' + ('D' if kind == 'DEL' else 'I')
+            fmt = QUERY_FORMAT + ':TYPE:SIZE:EXTENDGRAPHCIGAR'
+            sample = f'{QUERY_SAMPLE}:{kind}:{size}:>{abs(size)}' + ('D' if kind == 'DEL' else 'I')
         return f'chr1\t{pos}\t{identifier}\tN\t<{kind}>\t.\tPASS\tSVTYPE={kind};END={end};SVLEN={size}\t{fmt}\t{sample}\n'
 
     def write(self, name, records, coverage=None):
@@ -53,6 +59,8 @@ class ChildHaplotypeSummaryTests(unittest.TestCase):
         command = [sys.executable, '-B', str(SCRIPT), '--child', *map(str, children)]
         for role in ('mother', 'father'):
             command += ['--' + role, str(self.paths[role + '_h1']), str(self.paths[role + '_h2'])]
+        # The records have no LABEL_H, so the PA-edge filter is off.
+        command += ['--pa-edge-distance', '0', '--query-paths', str(self.query_paths)]
         result = subprocess.run([*command, *map(str, extra)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         values = dict(line.split('\t', 1) for line in result.stdout.splitlines()
@@ -125,8 +133,8 @@ class ChildHaplotypeSummaryTests(unittest.TestCase):
         self.assertEqual(values['child_h3_total_sv'], '0')
 
     def test_all_mode_reports_variant_classes(self):
-        snp = 'chr1\t20021\tsnp\tC\tT\t.\tPASS\t.\tGT\t1\n'
-        indel = 'chr1\t40021\tindel\tA\tAT\t.\tPASS\t.\tGT\t1\n'
+        snp = 'chr1\t20021\tsnp\tC\tT\t.\tPASS\t.\t' + QUERY_FORMAT + '\t' + QUERY_SAMPLE + '\n'
+        indel = 'chr1\t40021\tindel\tA\tAT\t.\tPASS\t.\t' + QUERY_FORMAT + '\t' + QUERY_SAMPLE + '\n'
         self.write('child_h1', [snp, indel])
         self.write('child_h2', [self.sv(160001, 'paternal', size=-90)])
         self.write('mother_h1', [snp])

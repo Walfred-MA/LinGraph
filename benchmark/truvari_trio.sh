@@ -30,7 +30,9 @@ Usage:
     [--distance 500] \
     [--jobs 8] \
     [--fp child.fp.vcf] \
-    [--keep-temp]
+    [--keep-temp] \
+    [--whole-genome] \
+    [--exclude-bed regions.bed]
 
 Example:
   bash benchmark/truvari_trio.sh \
@@ -57,7 +59,10 @@ With --fp NA19240.fp1.vcf, the script writes:
 The script always reads the 0-based, half-open ##referenceCoverage records
 from mother_h1, mother_h2, father_h1, and father_h2, intersects their covered
 intervals, and passes the resulting BED to every truvari bench command. Use
---keep-temp to retain the generated BED.
+--keep-temp to retain the generated BED. --whole-genome skips this step: no
+coverage headers are needed and every call is benchmarked. --exclude-bed
+removes the given BED intervals (e.g. centromeres and telomeres, using the
+VCFs' contig names) from that shared region before benchmarking.
 USAGE
     exit 1
 }
@@ -69,6 +74,8 @@ DIST=500
 JOBS=8
 FP=""
 KEEP_TEMP=0
+WHOLE_GENOME=0
+EXCLUDE_BED=""
 INCLUDE_BED_PATH=""
 
 while [[ $# -gt 0 ]]; do
@@ -107,6 +114,15 @@ while [[ $# -gt 0 ]]; do
             KEEP_TEMP=1
             shift
             ;;
+        --whole-genome)
+            WHOLE_GENOME=1
+            shift
+            ;;
+        --exclude-bed)
+            [[ $# -ge 2 ]] || usage
+            EXCLUDE_BED="$2"
+            shift 2
+            ;;
         -h|--help)
             usage
             ;;
@@ -118,6 +134,10 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ ${#CHILD[@]} -eq 2 ]] || usage
+if [[ -n "$EXCLUDE_BED" ]]; then
+    [[ -r "$EXCLUDE_BED" ]] || { echo "ERROR: cannot read --exclude-bed $EXCLUDE_BED" >&2; exit 1; }
+    [[ "$WHOLE_GENOME" -eq 0 ]] || { echo "ERROR: --exclude-bed needs the shared parent region; drop --whole-genome" >&2; exit 1; }
+fi
 [[ ${#MOTHER[@]} -eq 2 ]] || usage
 [[ ${#FATHER[@]} -eq 2 ]] || usage
 
@@ -448,7 +468,67 @@ build_parent_include_bed() {
     echo "[truvari_trio] include BED: $interval_count intervals, $covered_bases covered bases" >&2
 }
 
-build_parent_include_bed
+# Remove the intervals of a normalized BED (right) from another (left).
+subtract_beds() {
+    local left="$1"
+    local right="$2"
+    local output="$3"
+
+    awk -F'\t' -v OFS='\t' '
+        NR == FNR {
+            count[$1]++
+            ex_start[$1 SUBSEP count[$1]]=$2
+            ex_end[$1 SUBSEP count[$1]]=$3
+            next
+        }
+        {
+            chrom=$1
+            cur=$2
+            end=$3
+            i=(chrom in cursor) ? cursor[chrom] : 1
+            while (i <= count[chrom] && ex_end[chrom SUBSEP i] <= cur)
+                i++
+            cursor[chrom]=i
+            for (j=i; j <= count[chrom] && ex_start[chrom SUBSEP j] < end; j++) {
+                if (ex_start[chrom SUBSEP j] > cur)
+                    print chrom, cur, ex_start[chrom SUBSEP j]
+                if (ex_end[chrom SUBSEP j] > cur)
+                    cur=ex_end[chrom SUBSEP j]
+            }
+            if (cur < end)
+                print chrom, cur, end
+        }
+    ' "$right" "$left" > "$output"
+}
+
+apply_exclude_bed() {
+    local raw="$TMP/exclude.raw.bed"
+    local excl="$TMP/exclude.bed"
+    local kept="$TMP/parents.all4.covered.excluded.bed"
+    local before after
+
+    awk -F'\t' -v OFS='\t' '!/^(#|track|browser)/ && NF >= 3 {print $1, $2, $3}' "$EXCLUDE_BED" > "$raw"
+    normalize_bed "$raw" "$excl"
+    subtract_beds "$INCLUDE_BED_PATH" "$excl" "$kept"
+    if [[ ! -s "$kept" ]]; then
+        echo "ERROR: nothing left of the shared parent region after --exclude-bed" >&2
+        return 1
+    fi
+    before=$(awk -F'\t' '{n += $3 - $2} END {print n + 0}' "$INCLUDE_BED_PATH")
+    after=$(awk -F'\t' '{n += $3 - $2} END {print n + 0}' "$kept")
+    INCLUDE_BED_PATH="$kept"
+    echo "[truvari_trio] --exclude-bed $EXCLUDE_BED: removed $((before - after)) bases" >&2
+    echo "[truvari_trio] include BED: $(wc -l < "$kept" | awk '{print $1}') intervals, $after covered bases" >&2
+}
+
+if [[ "$WHOLE_GENOME" -eq 1 ]]; then
+    echo "[truvari_trio] --whole-genome: no include BED, all calls are benchmarked" >&2
+else
+    build_parent_include_bed
+    if [[ -n "$EXCLUDE_BED" ]]; then
+        apply_exclude_bed
+    fi
+fi
 
 # One pairwise Truvari benchmark. stdout/stderr go into a per-job log so that
 # eight parallel jobs do not interleave their output.

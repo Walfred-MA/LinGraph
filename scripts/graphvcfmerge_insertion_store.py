@@ -53,6 +53,15 @@ BATCH_RECORD_LIMIT = 1024 * 1024    # larger record blobs are appended at once
 BATCH_FLUSH_BYTES = 16 * 1024 * 1024
 SHARED_FS_LOCKS = 'LINGRAPH_SHARED_FS_LOCKS'
 STALE_LOCK_SECONDS = 1800           # a cross-node lock this old was left by a killed job
+# A holder refreshes its lock's time this often, so a lock held for longer
+# than STALE_LOCK_SECONDS (a long read or append of a large bundle) is never
+# taken for an abandoned one. Before 2026-11-17 it was not refreshed: a waiter
+# removed a live lock after 1800 s, both then used the bundle, and the first
+# holder failed releasing a lock that was gone.
+LOCK_REFRESH_SECONDS = 120
+_HELD = set()                       # this process's cross-node locks
+_HELD_LOCK = threading.Lock()
+_REFRESHER = {'pid': None}
 
 
 def _shared_fs():
@@ -77,6 +86,39 @@ def _break_stale(lock):
     print(f'[insertion-store] removed a stale lock ({age:.0f} s old): {lock}', file=sys.stderr, flush=True)
 
 
+def _refresh_held():
+    """Thread of one process: keep the time of every lock it holds current."""
+    while True:
+        time.sleep(LOCK_REFRESH_SECONDS)
+        with _HELD_LOCK:
+            held = list(_HELD)
+        for lock in held:
+            try:
+                os.utime(lock)
+            except OSError:
+                pass
+
+
+def _hold(lock):
+    with _HELD_LOCK:
+        _HELD.add(lock)
+        if _REFRESHER['pid'] != os.getpid():       # first lock of this process
+            _REFRESHER['pid'] = os.getpid()
+            threading.Thread(target=_refresh_held, name='insertion-store-locks', daemon=True).start()
+
+
+def _after_fork():
+    """A forked worker holds none of its parent's locks and has no refresher
+    thread (and must not inherit a mutex another thread held at the fork)."""
+    global _HELD_LOCK
+    _HELD_LOCK = threading.Lock()
+    _HELD.clear()
+    _REFRESHER['pid'] = None
+
+
+os.register_at_fork(after_in_child=_after_fork)
+
+
 @contextmanager
 def _node_lock(path):
     """Cross-node exclusive lock of one bundle under LINGRAPH_SHARED_FS_LOCKS;
@@ -97,9 +139,12 @@ def _node_lock(path):
             continue
         time.sleep(delay)
         delay = min(delay * 2, 0.25)
+    _hold(lock)
     try:
         yield
     finally:
+        with _HELD_LOCK:
+            _HELD.discard(lock)
         os.rmdir(lock)
 
 

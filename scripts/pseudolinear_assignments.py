@@ -344,6 +344,71 @@ def read_lifts(paths: Sequence[str]) -> Dict[str, Lift]:
     return result
 
 
+# Consecutive source-locus pieces were placed by a walk over the query
+# (_assign_consecutive_source_groups): at the facing edge of the last mapped
+# block. On the NA19240 trio about half of those lines had no parental match
+# (the position and size follow which pieces became mapped blocks, which
+# differs between haplotypes), so the walk is off. Pieces without a position
+# take GenomeLift's own placement instead (_place_lifted_pieces) or stay
+# unplaced.
+PLACE_BY_QUERY_WALK = False
+PLACE_LIFTED_PIECES = True
+LIFT_PLACED_OPERATION = "LIFT_PLACED"
+
+
+@dataclasses.dataclass(frozen=True, **_SLOTS)
+class LiftPlace:
+    """A PA GenomeLift placed by its neighbours' anchors only: a reference
+    position, no reference PA and no sequence mapping."""
+    allele: str
+    locus: core.Coord
+    path: str
+    start: int
+    end: int
+    strand: str
+    stage: int
+
+
+def read_lift_places(paths: Sequence[str]) -> List[LiftPlace]:
+    """GenomeLift rows whose final location (column 17,
+    ``tier|references|interval|rule``) names no reference PA and that have no
+    sequence mapping (column 18). Later files replace earlier rows of the
+    same PA (and part); rows without the mapping columns change nothing."""
+    found: Dict[Tuple[str, int], Optional[LiftPlace]] = {}
+    for path in paths:
+        if not path:
+            continue
+        with open(path) as handle:
+            for raw in handle:
+                if not raw.strip() or raw.startswith("#"):
+                    continue
+                fields = raw.rstrip("\r\n").split("\t")
+                if fields[0] in {"allelename", "DEL", "NA"} or len(fields) < 18:
+                    continue
+                match = re.fullmatch(r"part_(\d+)", fields[6].strip())
+                part = int(match.group(1)) if match else 0
+                key = (fields[0], part)
+                found[key] = None
+                location = fields[16].strip().split("|", 3)
+                if (
+                    len(location) != 4
+                    or location[1].strip() not in {"", "."}
+                    or fields[17].strip() not in {"", "."}
+                ):
+                    continue
+                locus = core.parse_coord(_part_value(fields[2], part))
+                text = location[2].strip()
+                place = core.parse_coord(text) or core.parse_coord(text + "+")
+                if locus is None or place is None or locus.end <= locus.start:
+                    continue
+                stage = fields[14].strip().split(";")[0].strip()
+                found[key] = LiftPlace(
+                    fields[0], locus, place.chrom, place.start, place.end,
+                    place.strand, int(stage) if stage.isdigit() else 0,
+                )
+    return [place for place in found.values() if place is not None]
+
+
 def _offset(token: str, cap: int) -> int:
     token = (token or "0").rsplit(":", 1)[-1].strip()
     if token in {"", "-inf", "+inf", "inf"}:
@@ -3190,7 +3255,9 @@ def _assign_duplication_groups(rows: List[dict]) -> None:
     A short UNMAPPED interval may be absorbed only when duplicated PAs occur
     on both sides.  The source alignments continue to describe the individual
     duplicated PAs, while ``dup_group`` tells VCF generation to concatenate
-    their parent pieces (and the absorbed query gap) once.  This is one sorted
+    their parent pieces (and the absorbed query gap) once.  The group is a
+    pure insertion at the left flank's facing edge; reference between the
+    flanks is deleted only by the elected-map deletions.  This is one sorted
     pass per query contig; no pairwise PA comparison is performed.
     """
     by_contig: Dict[str, List[int]] = defaultdict(list)
@@ -3291,8 +3358,12 @@ def _assign_duplication_groups(rows: List[dict]) -> None:
                     f"{rows[first_index]['query_start']}-"
                     f"{rows[indexes[last_dup_position]]['query_end']}"
                 )
-                reference_start = min(left_anchor, right_anchor)
-                reference_end = max(left_anchor, right_anchor)
+                # The group is a pure insertion at the left flank's facing
+                # edge. The reference between the flanks is not replaced
+                # here: the elected-map deletions remove only the part of it
+                # nothing else maps to. (Claiming the whole span removed
+                # reference mapped elsewhere and hid those deletion lines.)
+                reference_start = reference_end = left_anchor
                 leader = rows[first_index]
                 leader_source_line = leader.get("source_line")
                 if leader_source_line in {None, "", "."}:
@@ -3326,6 +3397,191 @@ def _assign_duplication_groups(rows: List[dict]) -> None:
             # run, valid or not.  Continue after its last duplicated member;
             # an invalid run must not be reconsidered from its second PA.
             position = max(position + 1, last_dup_position + 1)
+
+
+def _is_consecutive_source_row(row: Mapping[str, object]) -> bool:
+    """An insertion piece with a source locus that has no reference position
+    and belongs to no duplication group."""
+    return bool(
+        row.get("kind") == "INSERTION"
+        and row.get("alternative_path") not in {None, "", "."}
+        and row.get("dup_group") in {None, "", "."}
+        and row.get("reference_path") in {None, "", "."}
+    )
+
+
+def _is_unplaced_plain_insertion_row(row: Mapping[str, object]) -> bool:
+    """An insertion piece without a source locus, a reference position or a
+    group (resolve_insertion_anchors would give it a neighbour's edge)."""
+    return bool(
+        row.get("kind") == "INSERTION"
+        and row.get("alternative_path") in {None, "", "."}
+        and row.get("dup_group") in {None, "", "."}
+        and row.get("reference_path") in {None, "", "."}
+    )
+
+
+def _is_placed_plain_insertion_row(row: Mapping[str, object]) -> bool:
+    """An insertion piece without a source locus or a group that has a
+    reference point of its own: the anchor of the alignment it was cut from.
+    Next to pieces of an alignment that lost its reference (a copy aligned to
+    its source locus) that anchor is a coordinate of the source locus, not
+    the place the sequence sits at."""
+    return bool(
+        row.get("kind") == "INSERTION"
+        and row.get("alternative_path") in {None, "", "."}
+        and row.get("dup_group") in {None, "", "."}
+        and row.get("reference_path") not in {None, "", "."}
+        and isinstance(row.get("reference_start"), int)
+        and row.get("reference_start") == row.get("reference_end")
+    )
+
+
+def _assign_consecutive_source_groups(rows: List[dict]) -> None:
+    """Place consecutive source-locus insertion pieces left without a position.
+
+    _assign_duplication_groups anchors only validated duplicated PAs. The
+    other insertion pieces that have a source locus (each with its own PA)
+    stayed unplaced. They are placed by one walk over each query contig's
+    intervals in query order:
+
+    * the frontier is the last reference (or alternative locus) position the
+      walk reached: the facing edge of the last PRIMARY row, or the point of
+      the last grouped or source-locus insertion that has a position, with
+      its template (reference path);
+    * consecutive unplaced pieces are collected while the walk goes on;
+    * when the walk reaches the next such row on the same template as the
+      frontier, the collected pieces are inserted at the frontier position;
+      on another template they stay unplaced;
+    * when the collected pieces are followed by unmapped query sequence (an
+      UNMAPPED row), they are inserted at the frontier position as well: the
+      frontier alone is trusted.
+
+    An UNMAPPED row, a break in the query intervals or a row whose position
+    is a span resets the frontier: nothing after them is placed from the
+    frontier before them. Pieces followed by a break (query sequence no row
+    describes) or by the contig end stay unplaced. Query-adjacent pieces
+    form one insertion: they get a
+    ``dup_group`` named C<n> and the frontier point, so VCF generation
+    concatenates them once in query order (PACLASS consecutivedup). An
+    insertion piece without a source locus that is query-adjacent to such
+    pieces is part of the same run and joins their group, whether or not it
+    has a point of its own (_is_placed_plain_insertion_row): that point never
+    moves the frontier and never ends a run. (Trusted, it cut one insertion
+    into several lines and put the pieces after it at the source locus's
+    coordinate.) A run with no source-locus piece is not touched here. It is a
+    pure insertion: reference between the frontier and the next position is
+    not replaced by it. That reference is a deletion only where nothing else
+    of the haplotype maps to it, which elected_map_deletions derives on its
+    own (an insertion plus a deletion). Run after _assign_duplication_groups.
+    """
+    by_contig: Dict[str, List[int]] = defaultdict(list)
+    for index, row in enumerate(rows):
+        if (
+            isinstance(row.get("query_start"), int)
+            and isinstance(row.get("query_end"), int)
+            and row["query_end"] > row["query_start"]
+        ):
+            by_contig[row["query_contig"]].append(index)
+
+    group_number = 0
+
+    def place(contig: str, members: Sequence[dict], frontier) -> None:
+        """Insert each query-adjacent run of the members that holds a
+        source-locus piece at the frontier, as one group."""
+        nonlocal group_number
+        template, position, frontier_row = frontier
+        run: List[dict] = []
+        for member in list(members) + [None]:
+            if member is not None and (
+                not run or member["query_start"] == run[-1]["query_end"]
+            ):
+                run.append(member)
+                continue
+            if any(_is_consecutive_source_row(piece) for piece in run):
+                group_number += 1
+                group_id = (
+                    f"C{group_number}:{contig}:"
+                    f"{run[0]['query_start']}-{run[-1]['query_end']}"
+                )
+                for piece in run:
+                    piece["dup_group"] = group_id
+                    piece["reference_path"] = template
+                    piece["reference_start"] = position
+                    piece["reference_end"] = position
+                    # As for a duplication group: the parent sequence is
+                    # rendered in the frontier row's query orientation.
+                    _orient_member_to_query_strand(
+                        piece,
+                        frontier_row.get("query_strand", piece.get("query_strand", "+")),
+                    )
+                    piece["reference_strand"] = ">"
+                    piece["anchor"] = position
+                    piece["dependency"] = "."
+            # A run of insertions without a source locus only: they keep
+            # their own point, or get one as before from
+            # resolve_insertion_anchors.
+            run = [member] if member is not None else []
+
+    for contig, indexes in by_contig.items():
+        indexes.sort(key=lambda index: (
+            rows[index]["query_start"], rows[index]["query_end"], index,
+        ))
+        frontier: Optional[Tuple[str, int, dict]] = None  # template, position, row
+        pending: List[dict] = []
+        cursor: Optional[int] = None
+        for index in indexes:
+            row = rows[index]
+            kind = row.get("kind")
+            if cursor is not None and row["query_start"] != cursor:
+                if (
+                    kind == "UNMAPPED" and row["query_start"] < cursor
+                    and pending and frontier is not None
+                ):
+                    # The same query sequence in both layers: unmapped in
+                    # the location layer under a sequence-source piece. The
+                    # pieces before it are followed by unmapped sequence;
+                    # the piece on it is not placed.
+                    place(contig, [
+                        member for member in pending
+                        if member["query_end"] <= row["query_start"]
+                    ], frontier)
+                frontier, pending = None, []
+            cursor = row["query_end"]
+            path = row.get("reference_path")
+            placed = (
+                path not in {None, "", "."}
+                and isinstance(row.get("reference_start"), int)
+                and isinstance(row.get("reference_end"), int)
+            )
+            plain = placed and _is_placed_plain_insertion_row(row)
+            if kind == "INSERTION" and (not placed or plain):
+                if frontier is not None and (
+                    plain
+                    or _is_consecutive_source_row(row)
+                    or _is_unplaced_plain_insertion_row(row)
+                ):
+                    pending.append(row)
+                continue
+            if not placed:
+                # UNMAPPED (or any other row without a position): a barrier
+                # for what follows. Pieces followed by unmapped sequence are
+                # placed at the frontier: it alone is trusted.
+                if kind == "UNMAPPED" and pending and frontier is not None:
+                    place(contig, pending, frontier)
+                frontier, pending = None, []
+                continue
+            if pending and frontier is not None and path == frontier[0]:
+                place(contig, pending, frontier)
+            pending = []
+            if kind == "PRIMARY":
+                frontier = (path, _reference_edge_at_query_side(row, "right"), row)
+            elif row["reference_start"] == row["reference_end"]:
+                # A grouped or source-locus insertion with a position: the
+                # walk stays at its point.
+                frontier = (path, row["reference_start"], row)
+            else:
+                frontier = None
 
 
 _FLIP_STRAND = {"+": "-", "-": "+", ">": "<", "<": ">"}
@@ -3481,6 +3737,12 @@ def _assign_insertion_anchor_intervals(rows: List[dict]) -> None:
                     else:
                         point = left_anchor
                     left_anchor = right_anchor = point
+                if str(first.get("dup_group") or "").startswith(("C", "D")):
+                    # A duplication or consecutive-source group is a pure
+                    # insertion at the point its members were given; the
+                    # reference between the flanks is left to the elected-map
+                    # deletions.
+                    left_anchor = right_anchor = first["reference_start"]
                 group_number += 1
                 group_id = str(first.get("dup_group") or (
                     f"I{group_number}:{first['query_contig']}:"
@@ -3507,6 +3769,8 @@ def resolve_insertion_anchors(rows: List[dict]) -> None:
     source mapping receive anchors here.
     """
     _assign_duplication_groups(rows)
+    if PLACE_BY_QUERY_WALK:
+        _assign_consecutive_source_groups(rows)
     _assign_insertion_anchor_intervals(rows)
     by_contig: Dict[str, List[int]] = defaultdict(list)
     for index, row in enumerate(rows):
@@ -3567,7 +3831,7 @@ def resolve_insertion_anchors(rows: List[dict]) -> None:
             }
             if has_alternative_source:
                 # Alternative-source rows are anchored only as one grouped
-                # duplication replacement by _assign_duplication_groups.
+                # duplication insertion by _assign_duplication_groups.
                 # Never fall back to a single PA-priority neighbor here.
                 continue
             neighbors = [
@@ -3685,7 +3949,7 @@ def _assignment_alignment_cigar(row: Mapping[str, object]) -> str:
         return materialized
     if (
         row.get("kind") == "UNMAPPED"
-        or row.get("operation") == "GROUPED_UNMAPPED"
+        or row.get("operation") in {"GROUPED_UNMAPPED", LIFT_PLACED_OPERATION}
     ):
         # A duplication group may absorb a short unmapped query gap between
         # its members. That sequence was never aligned; graphreftovcf renders
@@ -3920,6 +4184,241 @@ def write_rows(path: str, rows: Sequence[dict]) -> None:
     os.replace(temporary, path)
 
 
+def _subtract_intervals(
+    start: int, end: int, covered: Sequence[Tuple[int, int]],
+) -> List[Tuple[int, int]]:
+    """[start, end) minus the sorted, merged ``covered`` intervals."""
+    free: List[Tuple[int, int]] = []
+    cursor = start
+    index = bisect.bisect_right(covered, (start, math.inf)) - 1
+    index = max(index, 0)
+    while index < len(covered) and covered[index][0] < end:
+        low, high = covered[index]
+        if high > cursor:
+            if low > cursor:
+                free.append((cursor, low))
+            cursor = max(cursor, high)
+        index += 1
+    if cursor < end:
+        free.append((cursor, end))
+    return free
+
+
+def _merge_sorted_intervals(
+    intervals: Iterable[Tuple[int, int]],
+) -> List[Tuple[int, int]]:
+    merged: List[Tuple[int, int]] = []
+    for start, end in sorted(intervals):
+        if merged and start <= merged[-1][1]:
+            if end > merged[-1][1]:
+                merged[-1] = (merged[-1][0], end)
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _place_lifted_pieces(
+    rows: List[dict], places: Sequence[LiftPlace],
+) -> Dict[str, int]:
+    """Give query sequence no row places the position GenomeLift gave its PA.
+
+    GenomeLift places a PA by its neighbours' anchors even when it matches no
+    reference PA: a reference point, "inserted here". The alignment step has
+    nothing to align such a PA against and writes no row, so its query
+    sequence ended as UNMAPPED. Here the part of such a PA's query interval
+    that no PRIMARY or INSERTION row (of either layer) describes becomes an
+    INSERTION row at GenomeLift's point: a pure insertion, rendered from the
+    query by VCF generation. Nothing else is inferred:
+
+    * only a point placement is used; a PA placed on a reference interval
+      (somewhere inside it) is left as it is;
+    * a PA GenomeLift did not place is left as it is;
+    * query sequence another row already describes is not touched;
+    * query sequence at a contig end (the first or the last stretch of the
+      contig any row describes) is left as it is: an assembly breaks where
+      it is least reliable, and only one side vouches for the piece. On the
+      NA19240 trio, of three rules (none; this one; a mapped block on both
+      sides) this one left the fewest insertions without a parental match
+      (24 of 122 judged, against 37 of 141 and 30 of 110).
+
+    The sequence is oriented as the nearest mapped block (PRIMARY row) of the
+    same query contig on that reference path maps it; without one, by the
+    PA's own strands. Query-adjacent new rows at one point form one insertion
+    (``dup_group`` L<n>). UNMAPPED rows are cut back to what stays unmapped.
+    Rows are finished: new rows get the next assignment ids.
+    """
+    stats = defaultdict(int)
+    if not places:
+        return stats
+    by_contig: Dict[str, List[dict]] = defaultdict(list)
+    for row in rows:
+        if (
+            isinstance(row.get("query_start"), int)
+            and isinstance(row.get("query_end"), int)
+            and row["query_end"] > row["query_start"]
+        ):
+            by_contig[row["query_contig"]].append(row)
+    places_by_contig: Dict[str, List[LiftPlace]] = defaultdict(list)
+    for place in places:
+        stats["placed_by_anchors"] += 1
+        stats["placed_by_anchors_bases"] += place.locus.end - place.locus.start
+        if place.end != place.start:
+            stats["on_an_interval"] += 1
+            stats["on_an_interval_bases"] += place.locus.end - place.locus.start
+            continue
+        places_by_contig[place.locus.chrom].append(place)
+
+    next_id = len(rows)
+    added: List[dict] = []
+    removed: set = set()
+    group_number = 0
+    for contig, contig_places in places_by_contig.items():
+        local = by_contig.get(contig, [])
+        blocks = sorted(
+            (
+                row for row in local
+                if row.get("kind") == "PRIMARY"
+                and row.get("reference_path") not in {None, "", "."}
+            ),
+            key=lambda row: (row["query_start"], row["query_end"]),
+        )
+        if not blocks:
+            stats["no_mapped_block_on_contig"] += len(contig_places)
+            continue
+        block_starts = [row["query_start"] for row in blocks]
+        first_start = min(row["query_start"] for row in local)
+        last_end = max(row["query_end"] for row in local)
+        covered = _merge_sorted_intervals(
+            (row["query_start"], row["query_end"]) for row in local
+            if row.get("kind") in {"PRIMARY", "INSERTION"}
+        )
+        taken: List[Tuple[int, int]] = []
+        new_rows: List[dict] = []
+        contig_places.sort(key=lambda place: (
+            place.locus.start, place.locus.end, place.allele,
+        ))
+        for place in contig_places:
+            free = _subtract_intervals(
+                place.locus.start, place.locus.end,
+                _merge_sorted_intervals(covered + taken),
+            )
+            if not free:
+                stats["already_described"] += 1
+                continue
+            placed_any = False
+            for start, end in free:
+                if start <= first_start or end >= last_end:
+                    stats["at_a_contig_end"] += 1
+                    stats["at_a_contig_end_bases"] += end - start
+                    continue
+                # The nearest mapped block on GenomeLift's reference path
+                # gives the orientation; the nearest block of any path owns
+                # the row (source line, interval metadata).
+                position = bisect.bisect_left(block_starts, start)
+                near = sorted(
+                    blocks[max(0, position - 50):position + 50],
+                    key=lambda row: (
+                        max(row["query_start"] - end, start - row["query_end"], 0),
+                        row["query_start"],
+                    ),
+                )
+                owner_row = near[0]
+                same_path = next(
+                    (row for row in near if row["reference_path"] == place.path),
+                    None,
+                )
+                if same_path is not None:
+                    query_strand = same_path["query_strand"]
+                    reference_strand = same_path["reference_strand"]
+                else:
+                    stats["oriented_by_own_strands"] += 1
+                    query_strand = place.locus.strand or "+"
+                    reference_strand = "<" if place.strand == "-" else ">"
+                owner = _row_owner(owner_row)
+                new_rows.append({
+                    "kind": "INSERTION", "query_contig": contig,
+                    "query_start": start, "query_end": end,
+                    "query_strand": query_strand,
+                    "reference_path": place.path,
+                    "reference_start": place.start,
+                    "reference_end": place.start,
+                    "reference_strand": reference_strand,
+                    "alternative_path": ".", "alternative_start": ".",
+                    "alternative_end": ".", "alternative_strand": ".",
+                    "anchor": place.start, "dependency": ".",
+                    "operation": LIFT_PLACED_OPERATION, "interval": owner,
+                    "source_line": owner_row.get(
+                        "source_line", getattr(owner, "source_line", "."),
+                    ),
+                    "pa_name": place.allele, "reference_pa": ".",
+                    "region_tier": "owned", "encoded": False,
+                    "lift_stage": place.stage, "secondary_lift": False,
+                    "lift_kind": "location", "lift_role": "main",
+                    "resurrected_lift": False, "alignment_score": 0.0,
+                    "pa_path": "pri",
+                })
+                taken.append((start, end))
+                placed_any = True
+                stats["placed_rows"] += 1
+                stats["placed_bases"] += end - start
+            if placed_any:
+                stats["placed_pieces"] += 1
+        if not new_rows:
+            continue
+        # Query-adjacent rows at one point, in one orientation: one insertion.
+        new_rows.sort(key=lambda row: row["query_start"])
+        run: List[dict] = []
+        for row in new_rows + [None]:
+            if row is not None and (
+                not run or (
+                    row["query_start"] == run[-1]["query_end"]
+                    and all(
+                        row[key] == run[-1][key] for key in (
+                            "reference_path", "reference_start",
+                            "query_strand", "reference_strand",
+                        )
+                    )
+                )
+            ):
+                run.append(row)
+                continue
+            group_number += 1
+            group_id = (
+                f"L{group_number}:{contig}:"
+                f"{run[0]['query_start']}-{run[-1]['query_end']}"
+            )
+            for member in run:
+                member["dup_group"] = group_id
+            stats["insertions"] += 1
+            run = [row] if row is not None else []
+        added.extend(new_rows)
+        # What stays unmapped of the UNMAPPED rows under the new rows.
+        taken = _merge_sorted_intervals(taken)
+        for row in local:
+            if row.get("kind") != "UNMAPPED":
+                continue
+            left = _subtract_intervals(row["query_start"], row["query_end"], taken)
+            if left == [(row["query_start"], row["query_end"])]:
+                continue
+            stats["unmapped_bases_placed"] += (
+                row["query_end"] - row["query_start"]
+                - sum(end - start for start, end in left)
+            )
+            if not left:
+                removed.add(id(row))
+                continue
+            row["query_start"], row["query_end"] = left[0]
+            for start, end in left[1:]:
+                added.append(dict(row, query_start=start, query_end=end))
+    if removed:
+        rows[:] = [row for row in rows if id(row) not in removed]
+    for row in added:
+        next_id += 1
+        row["assignment_id"] = f"A{next_id}"
+    rows.extend(added)
+    return stats
+
+
 def build_assignments(
     input_path: str,
     coord_maps: Sequence[str],
@@ -3968,6 +4467,26 @@ def _build_assignments(
     sys.stderr.flush()
     rows = interval_assignment_rows(intervals)
     elected = time.monotonic()
+    if PLACE_LIFTED_PIECES:
+        placed = _place_lifted_pieces(rows, read_lift_places(coord_maps))
+        sys.stderr.write(
+            "[pseudolinear] GenomeLift placed "
+            f"{placed['placed_by_anchors']} PA(s) "
+            f"({placed['placed_by_anchors_bases']} bp) by anchors without a "
+            f"reference PA; {placed['placed_pieces']} of them got "
+            f"{placed['insertions']} insertion(s) at GenomeLift's point "
+            f"({placed['placed_bases']} bp, {placed['unmapped_bases_placed']} "
+            f"bp of it reported UNMAPPED before); left alone: "
+            f"{placed['on_an_interval']} on a reference interval "
+            f"({placed['on_an_interval_bases']} bp), "
+            f"{placed['already_described']} already described by other rows, "
+            f"{placed['no_mapped_block_on_contig']} on a contig without a "
+            f"mapped block, {placed['at_a_contig_end']} stretch(es) at a "
+            f"contig end ({placed['at_a_contig_end_bases']} bp); "
+            f"{placed['oriented_by_own_strands']} row(s) "
+            "oriented by the PA's own strands\n"
+        )
+        sys.stderr.flush()
     write_rows(output_path, rows)
     counts = defaultdict(int)
     for row in rows:

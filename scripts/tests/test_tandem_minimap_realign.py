@@ -242,11 +242,23 @@ class ScoreGateTests(SequenceAssertions):
     def test_failed_mapper_and_empty_result_retain_original(self):
         old = stage('200=')
         self.assertIs(self.run_candidate(old, []), old)
-        for error in (OSError('missing'), ValueError('invalid hit'),
+        for error in (ValueError('invalid hit'),
                       subprocess.TimeoutExpired('minimap2', 1)):
             with mock.patch.object(core, '_minimap2_tandem_hits', side_effect=error):
                 self.assertIs(core._realign_tandem_stage2(
                     self.stage1, old, self.backbone, self.qry, self.reader), old)
+
+    def test_missing_minimap2_stops_the_run(self):
+        old = stage('200=')
+        with mock.patch.object(core, '_minimap2_tandem_hits',
+                               side_effect=FileNotFoundError('minimap2')), \
+             self.assertRaises(FileNotFoundError):
+            core._realign_tandem_stage2(
+                self.stage1, old, self.backbone, self.qry, self.reader)
+        with mock.patch.dict(os.environ, {'GRAPH_CIGARTOREF_NO_MAPPY': '1'}), \
+             mock.patch.object(core, '_minimap2_executable', return_value=None), \
+             self.assertRaises(FileNotFoundError):
+            core._minimap2_tandem_hits('ACGT' * 50, 'ACGT' * 50)
 
     def test_minus_backbone_uses_oriented_reference(self):
         self.backbone = core.Coord('chr', 100, 300, '-')
@@ -275,7 +287,7 @@ class MinimapBackendTests(SequenceAssertions):
             return f'query\t200\t{q0}\t{q1}\t{strand}\treference\t200\t{r0}\t{r1}\t80\t80\t60\tcg:Z:{cigar}'
         output = '\n'.join((paf(0, 80, 0, 80, '80M'), paf(100, 200, 100, 200, '100='),
                             paf(0, 80, 0, 80, '80M', '-'), paf(0, 80, 0, 80, '79M')))
-        with mock.patch.object(core, '_mappy', None), \
+        with mock.patch.dict(os.environ, {'GRAPH_CIGARTOREF_NO_MAPPY': '1'}), \
              mock.patch.object(core, '_minimap2_executable', return_value='minimap2'), \
              mock.patch.object(core.subprocess, 'run', return_value=SimpleNamespace(
                  returncode=0, stdout=output)) as run:

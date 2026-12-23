@@ -257,8 +257,9 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="BP",
         help=(
             "publish the insertions of at least BP that one haplotype carries "
-            "(NSUP=1) to cohort.sv.<BP>singleton.vcf (10Ksingleton for 10000) "
-            "instead of cohort.sv.vcf; 0 keeps them (default 10000)"
+            "(NSUP=1) without a PA name or chain-placed (PACLASS consecutivedup), "
+            "and every row nested in them, to cohort.unusesingleton.vcf instead of "
+            "cohort.sv/indel/snp.vcf; 0 keeps them (default 10000)"
         ),
     )
     pa_group = parser.add_mutually_exclusive_group()
@@ -361,9 +362,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="minimum min(size)/max(size) for final SV merging (default: 0.5)",
     )
     parser.add_argument(
-        "--sequence-similarity", type=float, default=0.5,
+        "--sequence-similarity", type=float, default=0.7,
         metavar="FRACTION",
-        help="compatibility option; final insertion merging uses fixed KmerMatch cosine >=0.5",
+        help="insertion alignment similarity cutoff (default: 0.7); KmerMatch candidate selection uses cosine >=0.7",
     )
     parser.add_argument(
         "--partial-merge", action="store_true",

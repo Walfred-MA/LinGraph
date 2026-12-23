@@ -238,9 +238,7 @@ def test_trim_accounting_and_reverse_insertion_anchor():
     assert c._reverse_template_cigar('2DAC') == '2DGT'
 
 
-def test_native_and_fallback_affine_objectives_agree():
-    if c._parasail is None:
-        pytest.skip('native affine comparison requires parasail')
+def test_native_and_python_affine_objectives_agree():
     rng = random.Random(552)
     for match, mismatch, gap_open, gap_extend in [(4, -8, 12, 1), (1, -4, 4, 1)]:
         def score(ops):
@@ -250,11 +248,10 @@ def test_native_and_fallback_affine_objectives_agree():
             ref, qry = dna(rng, rng.randrange(5, 50)), dna(rng, rng.randrange(5, 50))
             kwargs = dict(match_score=match, mismatch_score=mismatch, gap_open=gap_open, gap_extend=gap_extend)
             native = c._global_affine_payload_align(ref, qry, **kwargs)
-            with mock.patch.object(c, '_parasail', None):
-                fallback = c._global_affine_payload_align(ref, qry, **kwargs)
+            python = c._affine_global_fallback(ref, qry, match, mismatch, gap_open, gap_extend)
             check_spelling(ref, qry, native)
-            check_spelling(ref, qry, fallback)
-            assert score(native) == score(fallback)
+            check_spelling(ref, qry, python)
+            assert score(native) == score(python)
 
 
 @pytest.mark.parametrize('is_main', [True, False])
@@ -305,12 +302,3 @@ def test_late_encoding_preserves_main_and_nested_reference_coordinates(is_main, 
         assert [t.n for t in encoded[0].ops if t.op == 'I'] == [111]
         called = calls(chromosome, query, result)
         assert any(event[0] == 'INS_INS' and event[3:] == (111, 0) for event in called)
-
-
-def test_no_parasail_repeat_consolidation_preserves_one_sv():
-    _, _, _, ref, qry = repeat_pair()
-    old = c._tm_ops_from_cigar_on_sequences(ref, qry, '300=111=37I37=74I300=')
-    with mock.patch.object(c, '_parasail', None):
-        new = c._tm_consolidate_sv_ops(old, ref, qry)
-    check_spelling(ref, qry, new)
-    assert [n for n, op, _ in new if op == 'I'] == [111]

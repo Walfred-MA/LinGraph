@@ -1,10 +1,16 @@
-// largeSingletonFilter: drop large singleton insertions from a merged cohort grVCF.
+// largeSingletonFilter: drop large singleton insertions and deletions from a
+// merged cohort grVCF.
 //
-// An insertion row (INFO/SVTYPE=INS) of the main VCF (cohort.sv.vcf) is
-// removed when one haplotype carries it (INFO/NSUP=1; a row without NSUP
+// An insertion or deletion row (INFO/SVTYPE=INS or DEL) of the main VCF
+// (cohort.sv.vcf) is removed when one haplotype carries it (INFO/NSUP=1; a row without NSUP
 // counts the sample columns whose GT is not 0 or .) and its size
-// (INFO/MAXSIZE, else |SVLEN|) is at least --min-size. Deletions and other
-// types are kept.
+// (INFO/MAXSIZE, else |SVLEN|) is at least --min-size, unless its carrier has
+// a PA name (any FORMAT/ALLELENAME value of the carrier's column that is not
+// '.'): that insertion was called inside one alignment (a block and its
+// anchors), not between alignments, and is kept. An insertion at an inferred
+// position (INFO/PACLASS=consecutivedup: chain-placed, or anchorplaced:
+// rescued at GenomeLift's point) is removed with or without a PA name.
+// Other types are kept.
 // Rows nested inside a removed row (CHROM = the removed row's ID, at any
 // depth) are removed too, so no row is left on a sequence that is gone; with
 // -c the same is done in the companion files (cohort.indel.vcf: nested small
@@ -20,8 +26,13 @@
 //       [-r removed.tsv] [-x removed.vcf]
 //
 // The cohort pipeline does not use this tool: its merge publishes these rows
-// to cohort.sv.10Ksingleton.vcf directly. With -x, a merge published before
-// that gets the same layout (cohort.sv.vcf + the removed rows as a VCF).
+// to cohort.unusesingleton.vcf directly. With -x, a merge published before that
+// gets the same layout: the removed rows of every input in one VCF (the main
+// file's header plus any companion INFO/FORMAT/FILTER/ALT definition it
+// lacks; main rows, then each companion's), e.g. for a merge that wrote only
+// the SV rows to cohort.sv.10Ksingleton.vcf:
+//   largeSingletonFilter -i cohort.sv.10Ksingleton.vcf -o leftover.vcf -x cohort.unusesingleton.vcf
+//       -c cohort.indel.vcf new.indel.vcf -l cohort.snp.vcf new.snp.vcf
 
 #include <chrono>
 #include <cstdio>
@@ -190,20 +201,65 @@ int carriers(std::string_view line, size_t &first) {
     return count;
 }
 
+// True when the carrier (column FIRST of the row; 0 = none found) has a PA
+// name: any value of its FORMAT/ALLELENAME field that is not '.'.
+bool carrier_has_pa(std::string_view line, size_t first) {
+    if (first < 9) return false;
+    std::string_view format, carrier;
+    size_t column = 0, start = 0;
+    while (start <= line.size() && column <= first) {
+        size_t end = line.find('\t', start);
+        if (end == std::string_view::npos) end = line.size();
+        if (column == 8) format = line.substr(start, end - start);
+        if (column == first) carrier = line.substr(start, end - start);
+        ++column;
+        start = end + 1;
+    }
+    // The position of ALLELENAME among the FORMAT keys.
+    size_t index = 0, key = 0;
+    bool found = false;
+    while (key <= format.size()) {
+        size_t end = format.find(':', key);
+        if (end == std::string_view::npos) end = format.size();
+        if (format.substr(key, end - key) == "ALLELENAME") { found = true; break; }
+        ++index;
+        key = end + 1;
+    }
+    if (!found) return false;
+    size_t field = 0;
+    for (size_t i = 0; i < index; ++i) {
+        field = carrier.find(':', field);
+        if (field == std::string_view::npos) return false;
+        ++field;
+    }
+    std::string_view names = carrier.substr(field, carrier.find(':', field) - field);
+    size_t name = 0;
+    while (name <= names.size()) {
+        size_t end = names.find(',', name);
+        if (end == std::string_view::npos) end = names.size();
+        std::string_view value = names.substr(name, end - name);
+        if (!value.empty() && value != ".") return true;
+        name = end + 1;
+    }
+    return false;
+}
+
 void usage() {
     std::fprintf(stderr,
         "usage: largeSingletonFilter -i cohort.sv.vcf -o filtered.sv.vcf [-s 10000]\n"
         "           [-c IN OUT]... [-l IN OUT]... [-r removed.tsv]\n"
         "  -i, --input FILE     merged cohort SV VCF (plain or .gz)\n"
         "  -o, --output FILE    filtered VCF (.gz: compressed with gzip)\n"
-        "  -s, --min-size BP    remove singleton insertions of at least BP (default 10000;\n"
-        "                       deletions and other types are kept)\n"
+        "  -s, --min-size BP    remove singleton insertions of at least BP (default 10000)\n"
+        "                       whose carrier has no PA name (FORMAT/ALLELENAME '.');\n"
+        "                       deletions and other types are kept\n"
         "  -c, --companion IN OUT  also drop the removed rows' nested rows from IN\n"
         "                       (cohort.indel.vcf); repeatable\n"
         "  -l, --leaf IN OUT    the same for a file whose rows never hold other rows\n"
         "                       (cohort.snp.vcf): read once instead of twice; repeatable\n"
         "  -r, --removed FILE   write the removed rows (ID, CHROM, POS, SVTYPE, size, carrier, reason)\n"
-        "  -x, --removed-vcf FILE  write the main file's removed rows as a VCF (same header)\n");
+        "  -x, --removed-vcf FILE  write the removed rows of every input as one VCF (main file's\n"
+        "                       header and rows first, then each companion's rows)\n");
 }
 
 }  // namespace
@@ -259,7 +315,7 @@ int main(int argc, char **argv) {
         removed_out.open_write(removed_path);
         std::fprintf(removed_out.file, "ID\tCHROM\tPOS\tSVTYPE\tSIZE\tCARRIER\tREASON\n");
     }
-    long long seeds = 0;
+    long long seeds = 0, named = 0;   // named: large singletons kept for their PA name
     for (size_t index = 0; index < inputs.size(); ++index) {
         if (inputs[index].leaf) continue;
         Stream in;
@@ -289,17 +345,25 @@ int main(int argc, char **argv) {
             if (columns(line, field, 8) < 8) continue;
             if (nested_id(field[0]) && nested_id(field[2]))
                 children[std::string(field[0])].emplace_back(field[2]);
-            if (index != 0 || info_value(field[7], "SVTYPE") != "INS") continue;
+            const std::string_view svtype = info_value(field[7], "SVTYPE");
+            if (index != 0 || (svtype != "INS" && svtype != "DEL")) continue;
             long long size = row_size(field[7]);
             if (size < min_size) continue;
             // NSUP: merged rows count their supporting haplotypes; the
-            // sample columns are read only to name the carrier.
+            // sample columns are read to find the carrier (its PA name).
             std::string_view nsup = info_value(field[7], "NSUP");
             size_t first = 0;
             if (!nsup.empty() && nsup != ".") {
                 if (nsup != "1") continue;
-                if (removed_out.file) carriers(line, first);
+                carriers(line, first);
             } else if (carriers(line, first) != 1) {
+                continue;
+            }
+            // An insertion at an inferred position (PACLASS consecutivedup
+            // or anchorplaced) is removed with or without a PA name.
+            const std::string pa_class(info_value(field[7], "PACLASS"));
+            if (pa_class != "consecutivedup" && pa_class != "anchorplaced" && carrier_has_pa(line, first)) {
+                ++named;
                 continue;
             }
             std::string id(field[2]);
@@ -338,17 +402,62 @@ int main(int argc, char **argv) {
         removed_out.close();
     }
 
+    // -x: the main header with the companions' definition lines it lacks, and
+    // the same sample columns in every input (rows are appended under it).
+    std::string main_chrom;
+    std::vector<std::string> extra_definitions;
+    if (!removed_vcf.empty()) {
+        std::unordered_set<std::string> known;
+        for (size_t index = 0; index < inputs.size(); ++index) {
+            Stream in;
+            in.open_read(inputs[index].in);
+            Lines lines;
+            std::string_view line;
+            bool found = false;
+            while (lines.next(in.file, line)) {
+                if (line.empty()) continue;
+                if (line[0] != '#') break;
+                if (line.substr(0, 6) == "#CHROM") {
+                    if (index == 0) main_chrom = std::string(line);
+                    else if (line != main_chrom) {
+                        std::fprintf(stderr, "[largeSingletonFilter] ERROR: -x: sample columns of %s differ from %s\n",
+                                     inputs[index].in.c_str(), inputs[0].in.c_str());
+                        return 1;
+                    }
+                    found = true;
+                    break;
+                }
+                bool definition = line.substr(0, 7) == "##INFO=" || line.substr(0, 9) == "##FORMAT=" ||
+                                  line.substr(0, 9) == "##FILTER=" || line.substr(0, 6) == "##ALT=";
+                if (!definition) continue;
+                if (index == 0) known.insert(std::string(line));
+                else if (known.insert(std::string(line)).second) extra_definitions.emplace_back(line);
+            }
+            if (in.pipe) {  // stop gzip early without failing on SIGPIPE
+                pclose(in.file);
+                in.file = nullptr;
+            } else {
+                in.close();
+            }
+            if (!found) {
+                std::fprintf(stderr, "[largeSingletonFilter] ERROR: no #CHROM line in %s\n", inputs[index].in.c_str());
+                return 1;
+            }
+        }
+    }
+
     // Pass 2: write every file without the removed rows and the rows on them.
     std::string header = "##largeSingletonFilter=<MinSize=" + std::to_string(min_size)
         + ",Singletons=" + std::to_string(seeds) + ",NestedRemoved=" + std::to_string(nested)
-        + ",Description=\"haplotype-singleton insertions of at least MinSize bp removed, with the rows nested in them\">\n";
+        + ",Description=\"haplotype-singleton insertions of at least MinSize bp without a PA name removed, with the rows nested in them\">\n";
+    Stream extra;  // -x: every input's removed rows
+    if (!removed_vcf.empty()) extra.open_write(removed_vcf);
+    long long extra_rows = 0;
     for (size_t index = 0; index < inputs.size(); ++index) {
         Input &input = inputs[index];
-        Stream in, out, extra;
+        Stream in, out;
         in.open_read(input.in);
         out.open_write(input.out);
-        // The main file's removed rows, as a VCF with the full header.
-        if (index == 0 && !removed_vcf.empty()) extra.open_write(removed_vcf);
         Lines lines;
         std::string_view line;
         auto started = std::chrono::steady_clock::now();
@@ -356,8 +465,14 @@ int main(int argc, char **argv) {
         while (lines.next(in.file, line)) {
             bytes += line.size() + 1;
             if (!line.empty() && line[0] == '#') {
-                if (extra.file) {
-                    if (line.substr(0, 6) == "#CHROM") std::fputs(header.c_str(), extra.file);
+                if (extra.file && index == 0) {  // the main header, with the companions' definitions
+                    if (line.substr(0, 6) == "#CHROM") {
+                        for (const std::string &definition : extra_definitions) {
+                            std::fwrite(definition.data(), 1, definition.size(), extra.file);
+                            std::fputc('\n', extra.file);
+                        }
+                        std::fputs(header.c_str(), extra.file);
+                    }
                     std::fwrite(line.data(), 1, line.size(), extra.file);
                     std::fputc('\n', extra.file);
                 }
@@ -377,6 +492,7 @@ int main(int argc, char **argv) {
                         if (extra.file) {
                             std::fwrite(line.data(), 1, line.size(), extra.file);
                             std::fputc('\n', extra.file);
+                            ++extra_rows;
                         }
                         continue;
                     }
@@ -387,12 +503,17 @@ int main(int argc, char **argv) {
         }
         in.close();
         out.close();
-        extra.close();
         report_pass("pass 2 read+write", input.in, bytes, seconds_since(started));
         std::fprintf(stderr, "[largeSingletonFilter] %s: %lld row(s), %lld removed -> %s\n",
                      input.in.c_str(), input.rows, input.removed, input.out.c_str());
     }
-    std::fprintf(stderr, "[largeSingletonFilter] %lld singleton insertion(s) >= %lld bp; %lld nested row(s) removed with them\n",
-                 seeds, min_size, nested);
+    if (extra.file) {
+        extra.close();
+        std::fprintf(stderr, "[largeSingletonFilter] %lld removed row(s) of %zu input(s) -> %s\n", extra_rows,
+                     inputs.size(), removed_vcf.c_str());
+    }
+    std::fprintf(stderr, "[largeSingletonFilter] %lld singleton insertion(s) >= %lld bp without a PA name; %lld nested row(s) "
+                 "removed with them; %lld singleton insertion(s) >= %lld bp kept for their PA name\n",
+                 seeds, min_size, nested, named, min_size);
     return 0;
 }

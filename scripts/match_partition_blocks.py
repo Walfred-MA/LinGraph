@@ -59,6 +59,7 @@ from block_partition_alignments import (
     cached_cohort_assemblysmall_config,
     cached_cohort_block_paths,
     cached_cohort_merge_links,
+    graph_prefix,
 )
 from minsetref_core import IndexedFasta, mp_context, sanitize_id, wrap_fasta
 from summarize_partition_hotspot_segments import (
@@ -743,7 +744,8 @@ def _init_worker(
 def _process_graph(task: GraphTask) -> GraphResult:
     sequences: List[str] = []
     alleles: List[Allele] = []
-    graph_prefix = sanitize_id(task.graph_name)
+    # The prefix every later step looks alleles up by (g1 for g1_REF_h1_chr_0_50000).
+    allele_prefix = sanitize_id(graph_prefix(task.graph_name))
     for region in task.regions:
         fasta = _FASTAS[region.sample_index]
         if fasta is None:
@@ -762,7 +764,7 @@ def _process_graph(task: GraphTask) -> GraphResult:
             )
         sequence = fasta.fetch(region.contig, region.start, region.end)
         sample_name = _SAMPLE_NAMES[region.sample_index]
-        header = f"{graph_prefix}_{sample_name}_{region.input_index + 1}"
+        header = f"{allele_prefix}_{sample_name}_{region.input_index + 1}"
         # GenomeLift derives sample/haplotype from the allele name and expects
         # this field to contain only CONTIG:START-ENDSTRAND. Prefixing the
         # contig with the sample would make HG38 canonical contigs look like
@@ -1128,7 +1130,7 @@ def _process_cohort_partition(task: CohortTask) -> CohortResult:
         sample = row_samples[block.input_index]
         sample_region_counts[sample] += 1
         header = (
-            f"{sanitize_id(task.partition)}_{sanitize_id(sample)}_"
+            f"{sanitize_id(graph_prefix(task.partition))}_{sanitize_id(sample)}_"
             f"{sample_region_counts[sample]}"
         )
         locus = f"{block.contig}:{block.start}-{block.end}{block.strand}"

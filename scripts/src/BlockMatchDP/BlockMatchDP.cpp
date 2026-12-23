@@ -22,7 +22,12 @@
 // Step 2, glocal NW: the query is aligned end to end; the target has free
 // leading and trailing gaps. Pairing two cells scores their match (0 when
 // their groups differ; --pair-score log uses -ln(1 - similarity) times the
-// smaller self-match, with similarity capped at 0.999). Unpaired cells use affine costs: the first cell of a
+// smaller self-match, with similarity capped at 0.999). --pair-mismatch F also
+// subtracts F x (1 - similarity) x the mean of the two self-matches: the share
+// of the two cells that does not match, in their own size. Leaving both cells
+// unpaired costs --gap-factor x the sum of the self-matches, so with F above
+// 2 x --gap-factor cells with nothing in common are left unpaired (default 0:
+// pairing never scores below 0). Unpaired cells use affine costs: the first cell of a
 // run costs --gap-open-factor (default: equal to --gap-factor) times its
 // self-match, each further cell --gap-factor (default 1) times its self-match,
 // rounded to the nearest integer. --gap-open-mean F adds F times the mean
@@ -87,6 +92,7 @@ struct Options {
     double gap_factor = 1.0;
     double gap_open_factor = -1.0;  // default: equal to gap_factor (linear gaps)
     double gap_open_mean = 0.0;     // extra cost per gap run, in mean self-matches
+    double pair_mismatch = 0.0;     // pair penalty: F x (1 - similarity) x mean self-match
 };
 
 void usage() {
@@ -95,7 +101,7 @@ void usage() {
         "                    [--max-occurrence N] [--occurrence-source both|target]\n"
         "                    [--top-cells N] [--gap-factor F]\n"
         "                    [--gap-open-factor F] [--gap-open-mean F]\n"
-        "                    [--pair-score match|log] [-T threads]\n";
+        "                    [--pair-score match|log] [--pair-mismatch F] [-T threads]\n";
 }
 
 Options parse(int argc, char** argv) {
@@ -118,6 +124,7 @@ Options parse(int argc, char** argv) {
         else if (a == "--gap-open-factor") o.gap_open_factor = std::strtod(value().c_str(), nullptr);
         else if (a == "--gap-open-mean") o.gap_open_mean = std::strtod(value().c_str(), nullptr);
         else if (a == "--pair-score") o.pair_score = value();
+        else if (a == "--pair-mismatch") o.pair_mismatch = std::strtod(value().c_str(), nullptr);
         else if (a == "-h" || a == "--help") { usage(); std::exit(0); }
         else fail("unknown option " + a);
     }
@@ -125,6 +132,7 @@ Options parse(int argc, char** argv) {
     if (!(o.gap_factor >= 0)) fail("--gap-factor must be >= 0");
     if (o.gap_open_factor < 0) o.gap_open_factor = o.gap_factor;
     if (!(o.gap_open_mean >= 0)) fail("--gap-open-mean must be >= 0");
+    if (!(o.pair_mismatch >= 0)) fail("--pair-mismatch must be >= 0");
     if (o.pair_score != "match" && o.pair_score != "log") fail("--pair-score must be match or log");
     if (o.occurrence_source != "both" && o.occurrence_source != "target")
         fail("--occurrence-source must be both or target");
@@ -466,11 +474,15 @@ int main(int argc, char** argv) {
     // self-match m, -ln(1 - s) * m (rounded); 0 when match is 0.
     auto pair_score = [&](std::uint32_t a, std::uint32_t b) -> std::int64_t {
         const std::uint64_t m = score(a, b);
-        if (opt.pair_score == "match" || m == 0) return static_cast<std::int64_t>(m);
+        const bool plain = opt.pair_score == "match" || m == 0;
+        if (plain && opt.pair_mismatch <= 0) return static_cast<std::int64_t>(m);
         const double sa = static_cast<double>(self[a]), sb = static_cast<double>(self[b]);
         const double similarity = static_cast<double>(m) / std::sqrt(std::max(1.0, sa) * std::max(1.0, sb));
         const double smaller = std::min(sa, sb);
-        return static_cast<std::int64_t>(std::llround(-std::log(1.0 - std::min(similarity, 0.999)) * smaller));
+        double value = plain ? static_cast<double>(m) : -std::log(1.0 - std::min(similarity, 0.999)) * smaller;
+        // --pair-mismatch: the relative difference of the two cells, in their mean size.
+        if (opt.pair_mismatch > 0) value -= opt.pair_mismatch * (1.0 - std::min(similarity, 1.0)) * 0.5 * (sa + sb);
+        return static_cast<std::int64_t>(std::llround(value));
     };
     // Affine (Gotoh) gaps: the first unpaired cell of a run costs
     // gap_open_factor x self-match, every further cell gap_factor x self-match.
@@ -590,6 +602,7 @@ int main(int argc, char** argv) {
                  static_cast<unsigned long long>(identical), static_cast<unsigned long long>(query_gaps),
                  static_cast<unsigned long long>(target_gaps), static_cast<unsigned long long>(saturated));
     if (opt.occurrence_source != "both") std::fprintf(summary, "occurrence_source\t%s\n", opt.occurrence_source.c_str());
+    if (opt.pair_mismatch > 0) std::fprintf(summary, "pair_mismatch\t%g\n", opt.pair_mismatch);
     if (open_extra) std::fprintf(summary, "gap_open_mean\t%g\ngap_open_extra\t%lld\n", opt.gap_open_mean,
                                  static_cast<long long>(open_extra));
     std::fclose(summary);

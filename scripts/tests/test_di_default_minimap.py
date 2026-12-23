@@ -20,9 +20,10 @@ def early_payload(reference, query):
     return result
 
 
+# Callers that send a 1.5 kb pair to minimap2; the secondary SV window aligns
+# a pair of that size with parasail.
 PAYLOAD_CALLERS = (
-    core.minimap2_payload_ops, early_payload,
-    core._tm_realign_secondary_sv_window, core._realign_long_di_sequences,
+    core.minimap2_payload_ops, early_payload, core._realign_long_di_sequences,
 )
 
 
@@ -67,7 +68,6 @@ class BackendSelectionTests(unittest.TestCase):
         for caller in PAYLOAD_CALLERS:
             with self.subTest(caller=caller.__name__), \
                  mock.patch.dict(os.environ, {'GRAPH_CIGARTOREF_NO_MAPPY': '1'}), \
-                 mock.patch.object(core, '_parasail', None), \
                  mock.patch.object(core, '_minimap2_executable', return_value='minimap2'), \
                  mock.patch.object(core.subprocess, 'run', return_value=SimpleNamespace(
                      returncode=0, stdout=paf, stderr='')) as run:
@@ -92,7 +92,6 @@ class BackendSelectionTests(unittest.TestCase):
             module.Aligner.reset_mock()
             with self.subTest(caller=caller.__name__), \
                  mock.patch.dict(os.environ, {'GRAPH_CIGARTOREF_NO_MAPPY': '0'}), \
-                 mock.patch.object(core, '_parasail', None), \
                  mock.patch.object(core, '_mappy', module):
                 candidate = caller(reference, query)
                 self.assertIsNotNone(candidate)

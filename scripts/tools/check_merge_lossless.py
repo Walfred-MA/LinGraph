@@ -283,7 +283,48 @@ def project(carried, reference, stats_by_sample):
         for child, child_obs in rows:
             if (sample, child.id, child_obs) not in used:
                 stats_by_sample[sample]['nested_without_carried_parent'] += 1
+    for sample in events:
+        events[sample] = join_inside_deletions(events[sample], stats_by_sample[sample])
     return events
+
+
+def join_inside_deletions(sample_events, stats):
+    """A sample's own call inside one of its deletion rows (e.g. the insertion
+    of its substitution when the deletion moved onto a row starting earlier,
+    whose kept bases are nested) sits inside that row's interval on the
+    reference: such overlapping SV events become one event when their query
+    intervals follow each other in query order."""
+    svs = sorted((event for event in sample_events if event[8] == 'sv'),
+                 key=lambda event: (event[0], event[1], event[2]))
+    groups, reach = [], None
+    for event in svs:
+        if (groups and event[0] == groups[-1][0][0] and event[1] < reach
+                and (event[2] > event[1] or event[1] > groups[-1][0][1])):
+            groups[-1].append(event)
+            reach = max(reach, event[2])
+        else:
+            groups.append([event])
+            reach = event[2]
+    joined, dropped = [], set()
+    for group in groups:
+        if len(group) < 2:
+            continue
+        strand, contig = group[0][7], group[0][4]
+        if any(event[7] != strand or event[4] != contig for event in group):
+            continue
+        # Event bases are in query orientation: join in query order.
+        ordered = sorted(group, key=lambda event: (event[5], event[6]))
+        if any(after[5] != before[6] for before, after in zip(ordered, ordered[1:])):
+            continue
+        q0, q1 = ordered[0][5], ordered[-1][6]
+        joined.append((group[0][0], group[0][1], max(event[2] for event in group),
+                       ''.join(event[3] for event in ordered), contig, q0, q1, strand, 'sv',
+                       '+'.join(event[9] for event in ordered)))
+        dropped.update(id(event) for event in group)
+        stats['events_joined_by_query'] += 1
+    if not joined:
+        return sample_events
+    return [event for event in sample_events if id(event) not in dropped] + joined
 
 
 def check_sample(task):

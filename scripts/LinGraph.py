@@ -1235,10 +1235,50 @@ def individual_mode(args, runner, graph, output, samples, ref, cohort):
     return vcfs
 
 
+def fasta_backbone_sample(fasta):
+    """Backbone sample of a combined FASTA, as GrvcfGraph infers it: the source=
+    sample of the first record that is not an imported alternative (None: none)."""
+    try:
+        records = [line.split("\t") for line in Path(str(fasta) + ".fai").read_text().splitlines() if line]
+    except FileNotFoundError:
+        return None
+    with open(fasta, "rb") as handle:
+        for fields in records:
+            offset = int(fields[2])
+            start = max(0, offset - 65536)
+            handle.seek(start)
+            block = handle.read(offset - start).rstrip(b"\r\n")
+            header = block[block.rfind(b"\n>") + 2:] if b"\n>" in block else block.lstrip(b">")
+            tokens = header.decode(errors="replace").split()
+            if "sequence_role=imported_alternative" in tokens:
+                continue
+            for token in tokens:
+                if token.startswith("source="):
+                    return token[len("source="):].split(":")[0]
+    return None
+
+
+def gfa_backbone(args, graph_root, ref):
+    """The -r FASTA of the GFA export: the graph's combined backbone/catalog FASTA
+    when its backbone is the reference the cohort was called against, else that
+    reference's own FASTA (its templates are lifted onto it). A cohort called
+    against CHM13 on a graph built with HG38 as backbone must not get the
+    HG38-based reference_alternatives_novels.fa."""
+    combined = graph_root / "inputs" / "reference_alternatives_novels.fa"
+    if args.reference or not combined.is_file():
+        return ref[1] if args.reference else combined
+    sample = fasta_backbone_sample(combined)
+    if sample is None or sample == ref[0]:
+        return combined
+    say(f"GFA backbone: {ref[1]} (the cohort was called against {ref[0]}; "
+        f"{combined.name} is built on {sample})")
+    return Path(ref[1])
+
+
 def mc_graph(args, runner, graph, output, cohort, samples, ref):
     """Use the calling backbone and its freshly lifted fallback templates."""
     graph_root = graph.parent if graph.name == "summary" else graph
-    fixed = ref[1] if args.reference else graph_root / "inputs" / "reference_alternatives_novels.fa"
+    fixed = gfa_backbone(args, graph_root, ref)
     templates = (output / 'checkpoints/local_reference_templates.fa' if args.mode == 'graph'
                  else output / 'samples' / samples[0][0] / 'local_reference_templates.fa')
     for fasta in (fixed, templates):
@@ -1254,8 +1294,8 @@ def mc_graph(args, runner, graph, output, cohort, samples, ref):
         catalog = graph / "alternatives.fasta"
     merge_mode = cohort_merge.resolve_mode(args)
     vcf_inputs = cohort_merge.output_paths(output, merge_mode)
-    # cohort.sv.vcf has no large singleton insertions: the merge publishes
-    # them to cohort.sv.10Ksingleton.vcf, which the graph does not include
+    # The cohort files have no large singleton insertions: the merge publishes
+    # them, with the rows nested in them, to cohort.unusesingleton.vcf, which the graph does not include
     # (the GAF walks are told about them below).
     # The C++ exporter (GrvcfGraph) writes the GFA and every sample's GAF in one
     # assembly-free run: bases come from the merged grVCFs and the FASTAs above.
@@ -1285,7 +1325,15 @@ def mc_graph(args, runner, graph, output, cohort, samples, ref):
     # The large singleton insertions are not in the graph: their carriers'
     # GAF records break around them instead of losing the whole run.
     singleton_size = getattr(args, 'large_singleton_size', cohort_merge.LARGE_SINGLETON_SIZE)
-    singletons = cohort_merge.large_singleton_path(output, singleton_size) if singleton_size else None
+    # (a folder merged before the rename holds it under its previous name)
+    singletons = cohort_merge.published_large_singleton_path(output, singleton_size) if singleton_size else None
+    old = cohort_merge.old_large_singleton_path(output, singleton_size) if singleton_size else None
+    if singletons and old.is_file() and not singletons.is_file():
+        # Merges before 2026-11-08 left the indel/SNP rows nested in these
+        # insertions in cohort.indel.vcf / cohort.snp.vcf, which GrvcfGraph rejects.
+        raise ValueError(f"{old} is the old singleton file: move the rows nested in it out of "
+                         f"cohort.indel.vcf and cohort.snp.vcf into {singletons.name} "
+                         "(largeSingletonFilter -i OLD -c INDEL -l SNP -x NEW), then rerun")
     if singletons and (singletons.is_file() or args.dry_run):
         command += ["--excluded-vcf", singletons]
     if getattr(args, 'gaf_threads', None):
@@ -1738,9 +1786,9 @@ def main(argv=None):
         for path in cohort_merge.output_paths(output, cohort_merge.resolve_mode(args)):
             say(f"Merged VCF: {path}")
         size = getattr(args, 'large_singleton_size', cohort_merge.LARGE_SINGLETON_SIZE)
-        singletons = cohort_merge.large_singleton_path(output, size) if size else None
+        singletons = cohort_merge.published_large_singleton_path(output, size) if size else None
         if singletons and singletons.is_file():
-            say(f"Large singleton insertions (not in cohort.sv.vcf or the graph): {singletons}")
+            say(f"Large singleton insertions and the rows nested in them (not in the cohort files or the graph): {singletons}")
     if args.mc_graph:
         say(f"GFA: {output / 'cohort.gfa'} (including the links the sample walks add)")
         say(f"GAF: {output}/gaf/SAMPLE.gaf (summary: {output}/gaf/gaf_stats.tsv)")

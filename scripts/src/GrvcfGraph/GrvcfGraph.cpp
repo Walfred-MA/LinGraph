@@ -37,10 +37,12 @@
 //    is --query-lengths, else the largest mapped query coordinate. Also
 //    SAMPLE.gaf.breaks/unplaced/lengthdebug.tsv and gaf_stats.tsv.
 //    --excluded-vcf: rows left out of the graph on purpose (the merge's
-//    cohort.sv.10Ksingleton.vcf). A carrier's walk would miss their query
-//    bases, so its record ends before each such allele (QUERYCOORD) and the
-//    next starts after it; the run is not lost. Listed as excluded_row in
-//    SAMPLE.gaf.breaks.tsv.
+//    cohort.unusesingleton.vcf). A carrier's walk would miss an insertion's
+//    query bases, so its record ends before each such allele (QUERYCOORD) and
+//    the next starts after it; the run is not lost. A carrier of a left-out
+//    deletion would walk the bases it lacks: its record ends at the
+//    deletion's query point and the next starts after the deleted bases.
+//    Both are listed as excluded_row in SAMPLE.gaf.breaks.tsv.
 //
 // Scale: the VCFs are read once, uncompressed inputs in parallel byte ranges.
 // The scan writes the samples' alleles (20 bytes each) to per-worker spill
@@ -506,7 +508,7 @@ struct FormatKeys {
 void collect_alleles(string_view line, uint32_t row, bool snp, uint16_t chunk, const vector<int64_t> &columns,
                      Scanned &part, ObsCollector &collector, ObsSpill &spill, FormatKeys &format,
                      vector<string_view> &values, vector<string_view> &names, vector<string_view> &coords,
-                     vector<string_view> &kinds) {
+                     vector<string_view> &kinds, vector<std::pair<string, uint32_t>> &contig_cache) {
     auto split_view = [](string_view text, char separator, vector<string_view> &out) {
         out.clear();
         size_t start = 0;
@@ -579,14 +581,22 @@ void collect_alleles(string_view line, uint32_t row, bool snp, uint16_t chunk, c
                 if (high > int64_t(UINT32_MAX)) overflow = true;
             }
             if (overflow) low = high = 0;  // rows that are not walked may carry any coordinate
-            auto found = part.contig_ids.find(string(names[which]));
+            // A column stays on one query contig for many rows: its last
+            // name and number are kept (the same number the table gives).
+            auto &cached = contig_cache[c];
             uint32_t contig;
-            if (found == part.contig_ids.end()) {
-                contig = uint32_t(part.contigs.size());
-                part.contig_ids.emplace(string(names[which]), contig);
-                part.contigs.emplace_back(names[which]);
+            if (cached.second != UINT32_MAX && cached.first == names[which]) {
+                contig = cached.second;
             } else {
-                contig = found->second;
+                auto found = part.contig_ids.find(string(names[which]));
+                if (found == part.contig_ids.end()) {
+                    contig = uint32_t(part.contigs.size());
+                    part.contig_ids.emplace(string(names[which]), contig);
+                    part.contigs.emplace_back(names[which]);
+                } else {
+                    contig = found->second;
+                }
+                cached = {string(names[which]), contig};
             }
             uint8_t flags = (format.type >= 0 && kinds.size() == coords.size() && kinds[k] != "SNP") ? OBS_NOT_SNP_TYPE : 0;
             if (overflow) flags |= OBS_COORD_OVERFLOW;
@@ -743,6 +753,9 @@ void scan_chunk(const string &path, const Chunk &chunk, uint16_t chunk_index, Sc
         uint64_t number = 0;
         FormatKeys format;
         vector<string_view> values, names, coords, kinds;
+        // Per sample column of this input: last query contig name and number in this range.
+        vector<std::pair<string, uint32_t>> contig_cache(collector ? collector->columns[chunk.file].size() : 0,
+                                                          {string(), UINT32_MAX});
         while (reader.next(line)) {
             ++number;
             if (line.empty() || line[0] == '#' || blank_line(line)) continue;
@@ -753,7 +766,7 @@ void scan_chunk(const string &path, const Chunk &chunk, uint16_t chunk_index, Sc
                     if (collector) {
                         collect_alleles(line, uint32_t(out.rows.size()), row.kind == SNP, chunk_index,
                                         collector->columns[chunk.file], out, *collector, *spill, format,
-                                        values, names, coords, kinds);
+                                        values, names, coords, kinds, contig_cache);
                         if (collector->full(*spill)) collector->flush(*spill);
                     }
                     out.rows.push_back(row);
@@ -1750,6 +1763,9 @@ struct GafGraph {
     vector<uint32_t> var_parent, var_path;
     vector<uint32_t> var_start, var_end;
     vector<uint8_t> var_kind, var_reverse;
+    // Per key: some kept row has it as its parent (var_parent). An allele
+    // without children has nothing to splice, so its walk is one span.
+    vector<uint8_t> has_children;
     std::function<string(uint64_t)> key_name;
 
     struct Bounds {
@@ -1759,9 +1775,30 @@ struct GafGraph {
         return uint32_t(std::upper_bound(node_first.begin(), node_first.end(), node) - node_first.begin() - 1);
     }
     // The segment holding position p (< length) of sequence s, and its extent.
-    Bounds locate(uint32_t s, uint64_t p) const {
+    // hint: the cut index of an earlier lookup on s (walks move along a
+    // sequence), searched outwards from there; the same index as a full search.
+    Bounds locate(uint32_t s, uint64_t p, uint64_t *hint = nullptr) const {
         const uint32_t *cut = cuts.data() + offsets[s];
-        uint64_t k = std::upper_bound(cut, cut + unique[s], uint32_t(p)) - cut - 1;
+        const uint64_t n = unique[s];
+        const uint32_t x = uint32_t(p);
+        uint64_t k;
+        if (hint && *hint < n) {
+            uint64_t lo, hi, step = 1;
+            if (cut[*hint] <= x) {  // forward: cut[lo] <= x, and cut[hi] > x or hi == n
+                lo = *hint;
+                while (lo + step < n && cut[lo + step] <= x) lo += step, step *= 2;
+                hi = std::min(lo + step, n);
+            } else {  // backward: cut[hi] > x
+                hi = *hint;
+                while (hi >= step && cut[hi - step] > x) hi -= step, step *= 2;
+                lo = hi >= step ? hi - step : 0;
+            }
+            k = std::upper_bound(cut + lo, cut + hi, x) - cut - 1;
+            *hint = k;
+        } else {
+            k = std::upper_bound(cut, cut + n, x) - cut - 1;
+            if (hint) *hint = k;
+        }
         if (p >= sequences[s].length || k + 1 >= unique[s]) fail("internal: position outside its sequence");
         uint64_t j = (p - cut[k]) / max_node, start = cut[k] + j * max_node;
         return {node_first[s] + gap_nodes[offsets[s] + k] + j, start, std::min<uint64_t>(cut[k + 1], start + max_node)};
@@ -1776,15 +1813,33 @@ struct GafGraph {
         return std::min<uint64_t>(cut[k + 1], start + max_node) - start;
     }
     uint64_t length(uint64_t key) const { return key < sequences.size() ? sequences[key].length : 0; }
-    // Whether the GFA links handle a to handle b.
-    bool linked(uint64_t a, uint64_t b) const {
+    // Whether the GFA links handle a to handle b. hint: the links index of an
+    // earlier lookup (a walk's joins move along the graph), searched outwards
+    // from there; the same answer as a full search.
+    bool linked(uint64_t a, uint64_t b, uint64_t *hint = nullptr) const {
         uint64_t from = a, to = b;
         if (std::make_pair(b ^ 1, a ^ 1) < std::make_pair(from, to)) from = b ^ 1, to = a ^ 1;
         if (!(from & 1) && to == from + 2 && sequence_of(from >> 1) == sequence_of(to >> 1)) return true;
-        auto it = std::lower_bound(links.begin(), links.end(), std::make_pair(from, to),
-                                   [](const Link &link, const std::pair<uint64_t, uint64_t> &key) {
-                                       return std::make_pair(link.from, link.to()) < key;
-                                   });
+        const auto key = std::make_pair(from, to);
+        auto less = [](const Link &link, const std::pair<uint64_t, uint64_t> &value) {
+            return std::make_pair(link.from, link.to()) < value;
+        };
+        const uint64_t n = links.size();
+        uint64_t lo = 0, hi = n;
+        if (hint && *hint < n) {
+            uint64_t step = 1;
+            if (less(links[*hint], key)) {  // forward: links[lo] < key, and links[hi] >= key or hi == n
+                lo = *hint;
+                while (lo + step < n && less(links[lo + step], key)) lo += step, step *= 2;
+                hi = std::min(lo + step, n);
+            } else {  // backward: links[hi] >= key
+                hi = *hint;
+                while (hi >= step && !less(links[hi - step], key)) hi -= step, step *= 2;
+                lo = hi >= step ? hi - step : 0;
+            }
+        }
+        auto it = std::lower_bound(links.begin() + lo, links.begin() + hi, key, less);
+        if (hint) *hint = uint64_t(it - links.begin());
         return it != links.end() && it->from == from && it->to() == to;
     }
 };
@@ -1812,11 +1867,13 @@ uint64_t walked_length(const vector<Piece> &pieces) {
     return total;
 }
 
-// Query intervals of alleles left out of the graph (--excluded-vcf), per
-// sample: contig name, [qs, qe).
+// Alleles left out of the graph (--excluded-vcf), per sample: contig name and
+// query interval [qs, qe) of an allele with query bases (drop = 0), or the
+// query point (qs = qe) of a deletion and the bases it removes (drop).
 struct ExcludedSpan {
     string contig;
     uint64_t qs, qe;
+    uint64_t drop = 0;
 };
 
 using Stats = std::map<string, int64_t>;
@@ -1867,9 +1924,12 @@ class SampleWalker {
   public:
     SampleWalker(const GafGraph &graph, vector<Obs> records, Stats &stats)
         : g(graph), rec(std::move(records)), used(rec.size(), 0), stats(stats) {
-        std::stable_sort(rec.begin(), rec.end(), [](const Obs &a, const Obs &b) {
+        auto less = [](const Obs &a, const Obs &b) {
             return std::make_tuple(a.contig, a.qs, a.qe) < std::make_tuple(b.contig, b.qs, b.qe);
-        });
+        };
+        // build() hands the records already sorted (by contig, qs, qe, row): a
+        // stable sort would keep that order, so it only runs on other input.
+        if (!std::is_sorted(rec.begin(), rec.end(), less)) std::stable_sort(rec.begin(), rec.end(), less);
     }
     const GafGraph &g;
     vector<Obs> rec;
@@ -1908,10 +1968,11 @@ class SampleWalker {
     }
 
     // Forward piece covering [low, high) of a sequence (none when empty).
-    bool span(uint64_t key, uint64_t low, uint64_t high, vector<Piece> &out) const {
+    // hint: GafGraph::locate() search hint for consecutive spans of one sequence.
+    bool span(uint64_t key, uint64_t low, uint64_t high, vector<Piece> &out, uint64_t *hint = nullptr) const {
         if (high <= low) return false;
         if (key >= g.sequences.size() || high > g.sequences[key].length) fail("internal: span outside its sequence");
-        auto a = g.locate(uint32_t(key), low), b = g.locate(uint32_t(key), high - 1);
+        auto a = g.locate(uint32_t(key), low, hint), b = g.locate(uint32_t(key), high - 1, hint);
         out.push_back({a.node, b.node, false, uint32_t(low - a.start), uint32_t(b.end - high), uint32_t(b.end - a.start)});
         return true;
     }
@@ -1963,7 +2024,7 @@ class SampleWalker {
                 sv_reach.push_back(std::max(b, sv_reach.empty() ? b : sv_reach.back()));
             }
         vector<Piece> pieces;
-        uint64_t cursor = low;
+        uint64_t cursor = low, hint = UINT64_MAX;  // spans of `path` move forward
         bool has_last = false;  // a deletion spliced last: (last_position, last_start)
         size_t last_position = 0;
         uint64_t last_start = 0;
@@ -1995,7 +2056,7 @@ class SampleWalker {
                 skipped.insert(position);
                 continue;
             }
-            span(path, cursor, a, pieces);
+            span(path, cursor, a, pieces, &hint);
             vector<Piece> inner = allele(position, variant);
             pieces.insert(pieces.end(), inner.begin(), inner.end());
             used[position] = 1;
@@ -2005,7 +2066,7 @@ class SampleWalker {
             last_position = position;
             last_start = a;
         }
-        span(path, cursor, high, pieces);
+        span(path, cursor, high, pieces, &hint);
         return pieces;
     }
 
@@ -2017,9 +2078,13 @@ class SampleWalker {
         bool deletion = g.var_kind[variant] == K_DEL;
         uint64_t length = deletion ? 0 : g.length(path);
         vector<size_t> nested;
-        for (size_t candidate : between(rec[position].contig, low, high))
-            if (candidate != position) nested.push_back(candidate);
-        nested = edge_filter(nested, low, high, descending, !deletion, length, path);
+        // Only rows placed on this allele are spliced (splice() and the
+        // deletion branch keep var_parent == path): a leaf needs no search.
+        if (path < g.has_children.size() && g.has_children[path]) {
+            for (size_t candidate : between(rec[position].contig, low, high))
+                if (candidate != position) nested.push_back(candidate);
+            nested = edge_filter(nested, low, high, descending, !deletion, length, path);
+        }
         used[position] = 1;
         vector<Piece> pieces;
         if (deletion) {
@@ -2057,6 +2122,7 @@ struct Walk {
     uint64_t last = NO_KEY;  // last handle; NO_KEY while empty
     uint64_t start_offset = 0, end_trim = 0, variants = 0;
     vector<std::pair<uint64_t, uint64_t>> pending;  // links added by the extend() in progress
+    uint64_t link_hint = UINT64_MAX;  // GafGraph::linked() search hint (speed only)
 };
 
 using LinkSet = std::set<std::pair<uint64_t, uint64_t>>;
@@ -2074,8 +2140,8 @@ bool walk_append(const GafGraph &g, Walk &walk, const Piece &piece, Stats &stats
         walk.end_trim = piece.trim;
         return true;
     }
-    uint64_t length = g.node_length(walk.last >> 1);
-    if (walk.last == first && length - walk.end_trim == piece.offset) {
+    // (The segment length is looked up only when the piece starts on the walk's last segment.)
+    if (walk.last == first && g.node_length(walk.last >> 1) - walk.end_trim == piece.offset) {
         // Continue inside the same segment: the piece without its first segment.
         if (piece.first != piece.last) {
             uint64_t next = piece.reverse ? piece.first - 1 : piece.first + 1;
@@ -2089,7 +2155,7 @@ bool walk_append(const GafGraph &g, Walk &walk, const Piece &piece, Stats &stats
         ++stats["break_mid_node"];
         return false;
     }
-    if (!g.linked(walk.last, first)) {
+    if (!g.linked(walk.last, first, &walk.link_hint)) {
         auto key = link_key(walk.last, first);
         if (added.insert(key).second) {
             walk.pending.push_back(key);
@@ -2205,9 +2271,26 @@ struct GafResult {
 };
 
 // --excluded-vcf: every carrier column's ASSEMBLYCONTIG/QUERYCOORD spans
-// (START-END), read as collect_alleles reads them, by sample name.
+// (START-END), read as collect_alleles reads them, by sample name; and the
+// query point and size (|SVLEN|) of every carried deletion row
+// (INFO/SVTYPE=DEL) that is not on another row of these files (a deletion
+// nested in a left-out row removes bases no walk has).
 std::unordered_map<string, vector<ExcludedSpan>> read_excluded(const vector<string> &files) {
     std::unordered_map<string, vector<ExcludedSpan>> spans;
+    std::unordered_set<string> ids;                                     // every row of these files
+    vector<std::tuple<string, string, ExcludedSpan>> deletions;         // row CHROM, sample, point
+    auto info_value = [](string_view info, string_view key) {
+        size_t start = 0;
+        while (start <= info.size()) {
+            size_t stop = info.find(';', start);
+            string_view item = info.substr(start, stop == string_view::npos ? string_view::npos : stop - start);
+            if (item.size() > key.size() && item[key.size()] == '=' && item.compare(0, key.size(), key) == 0)
+                return item.substr(key.size() + 1);
+            if (stop == string_view::npos) break;
+            start = stop + 1;
+        }
+        return string_view();
+    };
     auto split = [](string_view text, char separator) {
         vector<string_view> out;
         size_t start = 0;
@@ -2237,6 +2320,15 @@ std::unordered_map<string, vector<ExcludedSpan>> read_excluded(const vector<stri
                 continue;
             }
             if (fields.size() < 10) continue;
+            ids.emplace(fields[2]);
+            // The bases a deletion row removes: |SVLEN| (POS and END do not
+            // give it the same way on a reference and on a nested row).
+            uint64_t deleted = 0;
+            if (info_value(fields[7], "SVTYPE") == "DEL") {
+                string_view length = info_value(fields[7], "SVLEN");
+                if (!length.empty() && length[0] == '-') length.remove_prefix(1);
+                if (!parse_u64(length, deleted)) deleted = 0;
+            }
             vector<string_view> keys = split(fields[8], ':');
             int64_t gt = -1, contig = -1, coord = -1;
             for (size_t k = 0; k < keys.size(); ++k) {
@@ -2254,12 +2346,23 @@ std::unordered_map<string, vector<ExcludedSpan>> read_excluded(const vector<stri
                     if (!text.empty() && (text.back() == '+' || text.back() == '-')) text.remove_suffix(1);
                     size_t dash = text.find('-');
                     uint64_t a = 0, b = 0;
-                    if (dash == string_view::npos || !parse_u64(text.substr(0, dash), a) ||
-                        !parse_u64(text.substr(dash + 1), b))
-                        continue;  // no query bases (a point)
-                    if (a > b) std::swap(a, b);
                     size_t which = names.size() > 1 ? k : 0;
-                    if (a == b || which >= names.size()) continue;
+                    if (dash == string_view::npos) {
+                        // No query bases (a point): only a deletion matters.
+                        if (deleted && which < names.size() && parse_u64(text, a))
+                            deletions.emplace_back(string(fields[0]), samples[c - 9],
+                                                   ExcludedSpan{string(names[which]), a, a, deleted});
+                        continue;
+                    }
+                    if (!parse_u64(text.substr(0, dash), a) || !parse_u64(text.substr(dash + 1), b)) continue;
+                    if (a > b) std::swap(a, b);
+                    if (which >= names.size()) continue;
+                    if (a == b) {
+                        if (deleted)
+                            deletions.emplace_back(string(fields[0]), samples[c - 9],
+                                                   ExcludedSpan{string(names[which]), a, a, deleted});
+                        continue;
+                    }
                     spans[samples[c - 9]].push_back({string(names[which]), a, b});
                 }
             }
@@ -2267,6 +2370,8 @@ std::unordered_map<string, vector<ExcludedSpan>> read_excluded(const vector<stri
         free(buffer);
         if (gz ? pclose(in) : fclose(in)) fail("cannot read " + file);
     }
+    for (auto &[chrom, sample, point] : deletions)
+        if (!ids.count(chrom)) spans[sample].push_back(std::move(point));
     return spans;
 }
 
@@ -2331,9 +2436,13 @@ GafResult write_sample_gaf(const GafGraph &g, const string &sample, GafInput inp
     GafResult result;
     Stats &stats = result.stats;
     LinkSet &added = result.added;
-    // This sample's excluded query spans by contig, sorted, overlaps merged.
-    std::unordered_map<string, vector<std::pair<uint64_t, uint64_t>>> gaps;
-    for (auto &span : excluded) gaps[span.contig].push_back({span.qs, span.qe});
+    // This sample's excluded query spans by contig, sorted, overlaps merged;
+    // and its left-out deletions by contig: (query point, bases removed).
+    std::unordered_map<string, vector<std::pair<uint64_t, uint64_t>>> gaps, left_out;
+    for (auto &span : excluded)
+        if (span.drop) left_out[span.contig].push_back({span.qs, span.drop});
+        else gaps[span.contig].push_back({span.qs, span.qe});
+    for (auto &item : left_out) std::sort(item.second.begin(), item.second.end());
     for (auto &[contig, list] : gaps) {
         std::sort(list.begin(), list.end());
         vector<std::pair<uint64_t, uint64_t>> merged;
@@ -2456,11 +2565,40 @@ GafResult write_sample_gaf(const GafGraph &g, const string &sample, GafInput inp
                     std::to_string(candidates.size()) + "\t" + items + "\n");
     };
 
+    // The left-out deletions (query point, bases) whose bases a walk of
+    // [qs, qe) with SURPLUS bases too many still has: those strictly inside,
+    // then with those at its start, at its end, or both; the first choice
+    // that removes exactly the surplus. Empty when none does. (A deletion
+    // between two runs is on neither run's walk: no surplus, nothing chosen.)
+    auto drops_for = [&](uint64_t qs, uint64_t qe, uint64_t surplus) {
+        vector<std::pair<uint64_t, uint64_t>> chosen;
+        auto found = left_out.find(current_contig);
+        if (found == left_out.end() || !surplus) return chosen;
+        auto &list = found->second;
+        auto from = std::lower_bound(list.begin(), list.end(), std::make_pair(qs, uint64_t(0)));
+        for (int choice = 0; choice < 4; ++choice) {
+            bool at_start = choice & 1, at_end = choice & 2;
+            uint64_t total = 0;
+            chosen.clear();
+            for (auto it = from; it != list.end() && it->first <= qe; ++it) {
+                if ((it->first == qs && !at_start) || (it->first == qe && !at_end)) continue;
+                chosen.push_back(*it);
+                total += it->second;
+            }
+            if (total == surplus) return chosen;
+        }
+        chosen.clear();
+        return chosen;
+    };
+
     // The walk pieces of one run (or anchorless interval); false when it cannot be walked.
+    // DROPS: the left-out deletions whose bases the pieces still have.
     auto place = [&](uint64_t qs, uint64_t qe, char qstrand, const Canon &run, const string &category,
-                     int64_t contig_id, vector<Piece> &pieces) -> bool {
+                     int64_t contig_id, vector<Piece> &pieces,
+                     vector<std::pair<uint64_t, uint64_t>> &drops) -> bool {
         vector<size_t> candidates = contig_id >= 0 ? sw.between(uint32_t(contig_id), qs, qe) : vector<size_t>();
         pieces.clear();
+        drops.clear();
         bool ok = false;
         if (run.ok) {
             pieces = sw.splice(run.key, run.low, run.high, candidates, run.strand != qstrand);
@@ -2487,6 +2625,11 @@ GafResult write_sample_gaf(const GafGraph &g, const string &sample, GafInput inp
         }
         // Bases of alleles left out of the graph (--excluded-vcf) are not walked.
         uint64_t expected = qe - qs - gap_bases(gaps_in(qs, qe));
+        if (ok && walked_length(pieces) > expected) {
+            // Bases of deletions left out of the graph are walked, not carried.
+            drops = drops_for(qs, qe, walked_length(pieces) - expected);
+            for (auto &drop : drops) expected += drop.second;
+        }
         if (ok && walked_length(pieces) != expected) {
             // A variant was not placed here: never write a walk that does not spell the query.
             ++stats["break_length_mismatch"];
@@ -2513,13 +2656,38 @@ GafResult write_sample_gaf(const GafGraph &g, const string &sample, GafInput inp
 
     // walk_on, with the record ended before each excluded allele's query
     // bases and restarted after them (the walk skips them; query positions
-    // and walk positions match one to one outside them).
-    auto walk_spans = [&](uint64_t qs, uint64_t qe, const vector<Piece> &all, int64_t spliced) -> bool {
+    // and walk positions match one to one outside them). At a left-out
+    // deletion (DROPS: query point, bases) the record ends too, and the walk
+    // bases the carrier lacks are skipped before the next record starts.
+    auto walk_spans = [&](uint64_t qs, uint64_t qe, const vector<Piece> &all, int64_t spliced,
+                          const vector<std::pair<uint64_t, uint64_t>> &drops) -> bool {
         auto inside = gaps_in(qs, qe);
-        if (inside.empty()) return walk_on(qs, qe, all, spliced);
+        if (inside.empty() && drops.empty()) return walk_on(qs, qe, all, spliced);
         vector<Piece> rest = all;
         uint64_t cursor = qs;
+        size_t next_drop = 0;
+        // The left-out deletions up to query position LIMIT.
+        auto drop_until = [&](uint64_t limit) -> bool {
+            for (; next_drop < drops.size() && drops[next_drop].first <= limit; ++next_drop) {
+                uint64_t at = drops[next_drop].first, bases = drops[next_drop].second;
+                if (at > cursor) {
+                    auto parts = split_pieces(g, rest, at - cursor);
+                    if (!walk_on(cursor, at, parts.first, spliced)) return false;
+                    spliced = 0;
+                    rest = std::move(parts.second);
+                    cursor = at;
+                }
+                rest = split_pieces(g, rest, bases).second;
+                close();
+                breaks.write(current_contig + "\t" + std::to_string(cursor) + "\t" + std::to_string(cursor) +
+                             "\t0\tEXCLUDED\texcluded_row\t.\n");
+                ++stats["excluded_deletions"];
+                stats["excluded_deletion_bases"] += int64_t(bases);
+            }
+            return true;
+        };
         for (auto &[a, b] : inside) {
+            if (!drop_until(a)) return false;
             if (a > cursor) {
                 auto parts = split_pieces(g, rest, a - cursor);
                 if (!walk_on(cursor, a, parts.first, spliced)) return false;
@@ -2533,11 +2701,13 @@ GafResult write_sample_gaf(const GafGraph &g, const string &sample, GafInput inp
             stats["excluded_bases"] += int64_t(b - a);
             cursor = b;
         }
+        if (!drop_until(qe)) return false;
         if (qe > cursor) return walk_on(cursor, qe, rest, spliced);
         return true;
     };
 
     vector<Piece> pieces;
+    vector<std::pair<uint64_t, uint64_t>> drops;
     for (auto &run : make_runs(input.intervals, canonical, stats)) {
         if (run.contig != current_contig) {
             close();
@@ -2549,8 +2719,8 @@ GafResult write_sample_gaf(const GafGraph &g, const string &sample, GafInput inp
         std::pair<size_t, vector<uint8_t>> snapshot{0, {}};
         if (contig_id >= 0) snapshot = sw.snapshot(uint32_t(contig_id), run.qs, run.qe);
         int64_t spliced_start = count("variants_spliced");
-        bool placed = place(run.qs, run.qe, run.qstrand, run.run, run.category, contig_id, pieces);
-        if (placed && walk_spans(run.qs, run.qe, pieces, count("variants_spliced") - spliced_start)) continue;
+        bool placed = place(run.qs, run.qe, run.qstrand, run.run, run.category, contig_id, pieces, drops);
+        if (placed && walk_spans(run.qs, run.qe, pieces, count("variants_spliced") - spliced_start, drops)) continue;
         report(run.contig, run.qs, run.qe, run.category, "run_failed", saved);
         // Variants consumed by the failed attempt stay available to the neighbouring runs.
         if (contig_id >= 0) sw.restore(snapshot);
@@ -2565,9 +2735,9 @@ GafResult write_sample_gaf(const GafGraph &g, const string &sample, GafInput inp
                 std::pair<size_t, vector<uint8_t>> member_snapshot{0, {}};
                 if (contig_id >= 0) member_snapshot = sw.snapshot(uint32_t(contig_id), member.qs, member.qe);
                 bool member_placed = place(member.qs, member.qe, run.qstrand, member.canonical, member.category,
-                                           contig_id, pieces);
+                                           contig_id, pieces, drops);
                 if (!member_placed ||
-                    !walk_spans(member.qs, member.qe, pieces, count("variants_spliced") - spliced_start)) {
+                    !walk_spans(member.qs, member.qe, pieces, count("variants_spliced") - spliced_start, drops)) {
                     if (contig_id >= 0) sw.restore(member_snapshot);
                     stats["run_dropped"] += member_placed;
                     report(run.contig, member.qs, member.qe, member.category,
@@ -3047,7 +3217,7 @@ int build(Options &opt) {
     // ---------------------------------------------------------- GAF
     if (!opt.gaf_folder.empty()) {
         GafGraph g{sequences, offsets, unique, node_first, cuts, gap_nodes, max_node, links, rows,
-                   {}, {}, {}, {}, {}, {}, {}};
+                   {}, {}, {}, {}, {}, {}, {}, {}};
         // Variant tables (gfa_interval_pipeline._write_variant_index): a row
         // nested in another row sits on that row's allele (a site's DUP_
         // template; a deletion's own key, by offset); a row on a FASTA path on
@@ -3085,7 +3255,10 @@ int build(Options &opt) {
                 g.var_end[i] = place[i].end;
             }
         }
-        g.key_name = [&](uint64_t key) -> string {
+        g.has_children.assign(deletion_base + row_count, 0);
+        for (uint32_t i : order)
+            if (g.var_parent[i] < g.has_children.size()) g.has_children[g.var_parent[i]] = 1;
+        g.key_name =[&](uint64_t key) -> string {
             if (key >= UINT32_MAX) return ".";
             if (key >= deletion_base) return string(row_name(uint32_t(key - deletion_base)));
             const Sequence &s = sequences[key];
@@ -3201,8 +3374,15 @@ int build(Options &opt) {
             if (opt.query_lengths.empty()) {
                 // GAF column 2: the largest mapped query coordinate of the contig.
                 for (auto &m : sample_intervals[k]) lengths[k][m.contig] = std::max(lengths[k][m.contig], m.qe);
-                for (auto &o : records)
-                    lengths[k][contig_names[o.contig]] = std::max<uint64_t>(lengths[k][contig_names[o.contig]], o.qe);
+                // Records are sorted by contig: one table update per contig run.
+                for (size_t i = 0; i < records.size();) {
+                    const uint32_t contig = records[i].contig;
+                    uint64_t high = 0;
+                    for (; i < records.size() && records[i].contig == contig; ++i)
+                        high = std::max<uint64_t>(high, records[i].qe);
+                    uint64_t &length = lengths[k][contig_names[contig]];
+                    length = std::max(length, high);
+                }
             }
             GafInput input{std::move(sample_intervals[k]), std::move(records)};
             auto found = excluded.find(sample_names[k]);
@@ -3295,14 +3475,49 @@ int build(Options &opt) {
         });
     };
 
-    // S lines: whole sequences per block, balanced by bases.
+    // S lines: blocks of about equal bases in (sequence, gap) order; a long
+    // sequence (a chromosome) is split between gaps, so it is not written by
+    // one thread. Block b covers gaps [starts[b], starts[b + 1]).
     uint64_t bases = 0;
     for (auto &s : sequences) bases += s.length;
     const uint64_t WINDOW = 8u << 20;
-    write_blocks('S', make_blocks(sequences.size(), [&](size_t s) { return sequences[s].length; }),
-                 [&](size_t first_sequence, size_t last_sequence, Writer &writer) {
+    struct GapPoint {
+        size_t s;
+        uint64_t k;  // gap k of sequence s (k == 0: the sequence start)
+    };
+    vector<GapPoint> starts{{0, 0}};
+    {
+        const uint64_t target = std::max<uint64_t>(1, bases / (uint64_t(std::max(1u, threads)) * 8));
+        uint64_t sum = 0;
+        for (size_t s = 0; s < sequences.size(); ++s) {
+            const uint64_t gaps = unique[s] ? unique[s] - 1 : 0;
+            if (sum + sequences[s].length < target || gaps < 2) {
+                sum += sequences[s].length;
+            } else {
+                const uint32_t *cut = cuts.data() + offsets[s];
+                for (uint64_t k = 0; k < gaps; ++k) {
+                    sum += cut[k + 1] - cut[k];
+                    if (sum >= target && k + 1 < gaps) {
+                        starts.push_back({s, k + 1});
+                        sum = 0;
+                    }
+                }
+            }
+            if (sum >= target && s + 1 < sequences.size()) {
+                starts.push_back({s + 1, 0});
+                sum = 0;
+            }
+        }
+        starts.push_back({sequences.size(), 0});
+    }
+    vector<std::pair<size_t, size_t>> s_blocks;
+    for (size_t b = 0; b + 1 < starts.size(); ++b) s_blocks.push_back({b, b + 1});
+    write_blocks('S', s_blocks, [&](size_t from, size_t to, Writer &writer) {
         string window, line;
-        for (size_t s = first_sequence; s < last_sequence; ++s) {
+        const GapPoint begin = starts[from], stop = starts[to];
+        for (size_t s = begin.s; s < stop.s || (s == stop.s && stop.k > 0); ++s) {
+            const uint64_t gaps = unique[s] ? unique[s] - 1 : 0;
+            const uint64_t first_gap = s == begin.s ? begin.k : 0, last_gap = s == stop.s ? stop.k : gaps;
             const Sequence &sequence = sequences[s];
             string name, kind;
             const Root *root = nullptr;
@@ -3319,9 +3534,13 @@ int build(Options &opt) {
                 kind = root->kind;
             }
             const uint32_t *cut = cuts.data() + offsets[s];
-            uint64_t id = node_first[s], window_start = 0;
+            // Segments before gap k of s (node numbering as in locate()).
+            auto gap_first = [&](uint64_t k) {
+                return k < gaps ? node_first[s] + gap_nodes[offsets[s] + k] : node_first[s + 1];
+            };
+            uint64_t id = gap_first(first_gap), window_start = 0;
             window.clear();
-            for (uint64_t k = 0; k + 1 < unique[s]; ++k) {
+            for (uint64_t k = first_gap; k < last_gap; ++k) {
                 for (uint64_t low = cut[k]; low < cut[k + 1]; low += max_node) {
                     uint64_t high = std::min<uint64_t>(cut[k + 1], low + max_node);
                     const char *piece;
@@ -3361,7 +3580,7 @@ int build(Options &opt) {
                     ++id;
                 }
             }
-            if (id != node_first[s + 1]) fail("internal: segment numbering mismatch for " + name);
+            if (id != gap_first(last_gap)) fail("internal: segment numbering mismatch for " + name);
         }
     });
 

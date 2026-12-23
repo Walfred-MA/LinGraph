@@ -146,14 +146,9 @@ def test_ten_percent_diverged_homologous_repairs_still_pass(n, strand):
         verify_spelling(unittest.TestCase(), c.query_only_graph_cigar(text), args[3][17:], args[-1])
 
 
-@pytest.mark.parametrize('native', [False, True])
-def test_native_and_fallback_random_alignment_cannot_bypass_acceptance(native):
-    if native and c._parasail is None:
-        pytest.skip('parasail not installed')
+def test_random_alignment_cannot_bypass_acceptance():
     r, q, _, _ = unrelated_pair(120, 120, 0)
-    original = c.parse_cigar_ops('120D120I' + q)
-    with mock.patch.object(c, '_parasail', c._parasail if native else None):
-        candidate = c._realign_long_di_sequences(r, q)
+    candidate = c._realign_long_di_sequences(r, q)
     assert candidate is None
 
 

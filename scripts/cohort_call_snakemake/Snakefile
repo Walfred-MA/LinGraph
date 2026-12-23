@@ -186,7 +186,7 @@ MERGE_SMALL_OPTION = "--output-small" if MERGE_EMIT_SMALL else ""
 MERGE_DISTANCE = int(MERGE_RUN.get("merge_distance", 500))
 MERGE_SIZE_SIMILARITY = float(MERGE_RUN.get("size_similarity", 0.5))
 MERGE_SEQUENCE_SIMILARITY = float(
-    MERGE_RUN.get("sequence_similarity", 0.5)
+    MERGE_RUN.get("sequence_similarity", 0.7)
 )
 MERGE_VAR_IN_INSERT = int(MERGE_RUN.get("var_in_insert", 100))
 # --partial-merge: no size cutoff, insertion similarity without the trimmed
@@ -196,8 +196,8 @@ MERGE_PARTIAL_MIN_SIZE = int(MERGE_RUN.get("partial_merge_min_size", 300))
 # --merge-recurrent: insertion rows merged into longer nearby ones at the end
 # of the top level (graphvcfmerge._exact_merge_recurrent).
 MERGE_RECURRENT = as_bool(MERGE_RUN.get("merge_recurrent", False))
-# Publish writes large singleton insertions to cohort.sv.10Ksingleton.vcf
-# instead of cohort.sv.vcf (0 = off); a Snakemake --config value, not part of
+# Publish writes large singleton insertions, with the rows nested in them, to
+# cohort.unusesingleton.vcf instead of the cohort files (0 = off); a Snakemake --config value, not part of
 # the run configuration.
 LARGE_SINGLETON_SIZE = int(config.get("large_singleton_size", 10000))
 KEEP_FULL_LOCUS_DUP_INSERTIONS = as_bool(MERGE_RUN.get(
